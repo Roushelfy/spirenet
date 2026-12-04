@@ -14,17 +14,28 @@ from spire.continuation import ARMS
 STAGES = ("screening", "ranking")
 
 
-def grid(root: Path, stage: str) -> dict:
+def evaluation_models(root: Path, stage: str, *, ready_only: bool = False) -> list[dict]:
     plan = read(root / "protocol.json")
     refs = read(Path(plan["references"]["path"]))
-    panel_ref = plan["panels"][stage]
-    panel = load_panel(panel_ref)
     models = []
     labels = LABELS[1:] if stage == "screening" else LABELS[-1:]
     for run in plan["runs"]:
         for label in labels:
-            frozen = freeze_stop(root, run["name"], label, create=False)
+            name = run["name"]
+            stop = root / "train" / name / "ckpt" / f"{label}-continuation.json"
+            if ready_only and not stop.exists():
+                continue
+            if ready_only:
+                # The stop was hashed before publication and winrate_shards checks the weight file again at launch.
+                frozen = read(stop)
+            else:
+                frozen = freeze_stop(root, name, label, create=False)
             milestone = read(Path(frozen["milestone"]["path"]))
+            if (milestone["decisions"] != plan["milestones"][label]
+                    or milestone["sha256"] != frozen["checkpoint"]["sha256"]
+                    or milestone["checkpoint"] != frozen["checkpoint"]["path"]
+                    or frozen["continuation"]["registration_sha256"] != run["branch"]["sha256"]):
+                raise ValueError(f"{name} {label} changed its registered stop")
             models.append({
                 "recipe": run["arm"], "suite": run["suite"], "training_seed": run["seed"], "label": label,
                 **{key: milestone[key] for key in (
@@ -37,6 +48,13 @@ def grid(root: Path, stage: str) -> dict:
             "recipe": role, "suite": suite, "training_seed": None, "label": "fixed",
             "checkpoint": model["path"], "sha256": model["sha256"], "version": model["version"],
         })
+    return models
+
+
+def prepare_tasks(root: Path, stage: str, models: list[dict]) -> dict:
+    plan = read(root / "protocol.json")
+    panel_ref = plan["panels"][stage]
+    panel = load_panel(panel_ref)
     # The archived complete source guards differ from U's registered source guard.
     # Both reference slots were preallocated for this case.
     tasks = []
@@ -51,10 +69,22 @@ def grid(root: Path, stage: str) -> dict:
                 "id": key, "checkpoint": model, "start": start, "stop": stop,
                 "output": str(root / stage / key),
             })
-    prepared = {"stage": stage, "panel": panel_ref, "evaluation": plan["evaluation"],
-                "protocol_sha256": digest(root / "protocol.json"), "tasks": tasks}
+    return {"stage": stage, "panel": panel_ref, "evaluation": plan["evaluation"],
+            "protocol_sha256": digest(root / "protocol.json"), "tasks": tasks}
+
+
+def grid(root: Path, stage: str) -> dict:
+    prepared = prepare_tasks(root, stage, evaluation_models(root, stage))
     freeze(root / f"{stage}-jobs.json", prepared)
     return prepared
+
+
+def frozen_task(root: Path, stage: str, registration: dict, task: dict) -> Path:
+    folder = root / "scoring-submissions" / stage
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{task['id']}.json"
+    freeze(path, registration | {"tasks": [task]})
+    return path
 
 
 def collect(root: Path, stage: str) -> tuple[dict, dict]:

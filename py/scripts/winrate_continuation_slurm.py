@@ -13,7 +13,7 @@ import shlex
 import sys
 from time import sleep
 
-from scripts.winrate_continuation_outcomes import STAGES, analyze, grid
+from scripts.winrate_continuation_outcomes import STAGES, analyze, evaluation_models, frozen_task, grid, prepare_tasks
 from scripts.winrate_continuation_wave import SUITES
 from scripts.winrate_fixed_pair import GPU_LIMIT, command, reference
 from scripts.winrate_fixed_pair_slurm import TERMINAL, requested_gpu_slots
@@ -87,7 +87,7 @@ def submit(root: Path, plan: dict, project: Path, stage: str, item: str, minutes
         ))
         args = ("--wrap=" + script,)
     else:
-        jobs = root / f"{stage}-jobs.json"
+        jobs = root / "scoring-submissions" / stage / f"{item}.json"
         fields["grid_sha256"] = digest(jobs)
 
         def shell(*pieces) -> str:
@@ -189,42 +189,45 @@ def advance(root: Path, project: Path, dry_run: bool) -> bool:
         elif run["suite"] in readiness:
             candidates.append(("train", name, run["wall_minutes"],
                                {"replay": readiness[run["suite"]], "suite": run["suite"]}))
-    eval_completed = eval_total = 0
-    if len(trained) == len(plan["runs"]):
-        for stage in STAGES:
-            stage_path = root / f"{stage}-jobs.json"
-            if dry_run and not stage_path.exists():
-                continue
-            prepared = read(stage_path) if stage_path.exists() else grid(root, stage)
-            panel = load_panel(prepared["panel"])
-            eval_total += len(prepared["tasks"])
-            for index, task in enumerate(prepared["tasks"]):
-                key = task["id"]
-                allocation = last.get((stage, key))
-                output = Path(task["output"])
-                score = output / "completed.json"
-                extra = {"index": index, "suite": task["checkpoint"]["suite"]}
-                if allocation is None:
-                    if score.exists():
-                        raise ValueError(f"{key} evaluated outside the allocation ledger")
-                else:
-                    if allocation["grid_sha256"] != digest(stage_path):
-                        raise ValueError(f"{key} changed its registered grid")
-                    stat = actual.get(allocation["job"], {}).get("state")
-                    if stat not in TERMINAL:
-                        continue
-                    if score.exists():
-                        eval_completed += 1
-                        continue
-                    attempts = sum(row["stage"] == stage and row["item"] == key for row in records)
-                    if attempts >= plan["evaluation"]["max_attempts"]:
-                        warnings[key] = {"state": stat, "job": allocation["job"], "attempts": attempts}
-                        continue
-                    expected = shard_seeds(task, panel)
-                    scored, _ = collect_attempts(output, task, panel["name"], expected, digest(root / "inputs.SHA256SUMS"))
-                    extra["prior_job"] = allocation["job"]
-                    extra["missing_seeds"] = [seed for seed in expected if seed not in scored]
-                candidates.append((stage, key, caps["eval_wall_minutes_per_shard"], extra))
+    eval_completed = eval_ready = 0
+    eval_total = caps["development_completed_game_ceiling"] // plan["evaluation"]["shard_size"]
+    for stage in STAGES:
+        prepared = prepare_tasks(root, stage, evaluation_models(root, stage, ready_only=True))
+        panel = load_panel(prepared["panel"])
+        eval_ready += len(prepared["tasks"])
+        for task in prepared["tasks"]:
+            key = task["id"]
+            allocation = last.get((stage, key))
+            output = Path(task["output"])
+            score = output / "completed.json"
+            extra = {"index": 0, "suite": task["checkpoint"]["suite"]}
+            if dry_run:
+                gate_file = root / "scoring-submissions" / stage / f"{key}.json"
+            else:
+                gate_file = frozen_task(root, stage, prepared, task)
+            if allocation is None:
+                if score.exists():
+                    raise ValueError(f"{key} evaluated outside the allocation ledger")
+            else:
+                if allocation["grid_sha256"] != digest(gate_file):
+                    raise ValueError(f"{key} changed its registered game and policy pair")
+                stat = actual.get(allocation["job"], {}).get("state")
+                if stat not in TERMINAL:
+                    continue
+                if score.exists():
+                    eval_completed += 1
+                    continue
+                attempts = sum(row["stage"] == stage and row["item"] == key for row in records)
+                if attempts >= plan["evaluation"]["max_attempts"]:
+                    warnings[key] = {"state": stat, "job": allocation["job"], "attempts": attempts}
+                    continue
+                expected = shard_seeds(task, panel)
+                scored, _ = collect_attempts(output, task, panel["name"], expected, digest(root / "inputs.SHA256SUMS"))
+                extra["prior_job"] = allocation["job"]
+                extra["missing_seeds"] = [seed for seed in expected if seed not in scored]
+            candidates.append((stage, key, caps["eval_wall_minutes_per_shard"], extra))
+    if eval_ready > eval_total:
+        raise ValueError("The available development shards exceed their registered game allocation")
     v_root = Path(plan["validation_protocol"]["path"]).parent
     v_status = read(v_root / "allocation.json")
     # Let V submit all of its available shards before admitting scored U work.
@@ -264,6 +267,7 @@ def advance(root: Path, project: Path, dry_run: bool) -> bool:
         cpu_budget -= cpus * seconds
     snapshot = {"protocol_sha256": protocol_sha, "readiness": readiness, "valid_training_endpoints": sorted(trained),
                 "development_tasks_complete": eval_completed, "development_tasks_total": eval_total,
+                "development_tasks_ready": eval_ready,
                 "allocation_usage": spent, "allocations": actual, "blocked_items": warnings,
                 "available_items": len(candidates), "giving_v_priority": v_priority,
                 "account_rtx_mid_requested_gpus": gpus, "next_items": [item[1] for item in selected]}
@@ -271,7 +275,9 @@ def advance(root: Path, project: Path, dry_run: bool) -> bool:
         print(json.dumps(snapshot))
         return False
     atomic_json(root / "allocation.json", snapshot)
-    if eval_total and eval_completed == eval_total:
+    if len(trained) == len(plan["runs"]) and eval_completed == eval_total:
+        for stage in STAGES:
+            grid(root, stage)
         analyze(root)
         return True
     if selected:
