@@ -17,6 +17,7 @@ from scripts.winrate_continuation_wave import LABELS, freeze_stop
 from scripts.winrate_fixed_pair import command, freeze, reference
 from scripts.winrate_fixed_pair_slurm import TERMINAL
 from scripts.winrate_shards import read
+from spire.continuation import object_sha256
 from spire.learner import Learner
 from spire.tokenize import Tokenizer
 from spire.train import build_net, load_config, load_vocab
@@ -198,29 +199,45 @@ def audit_run(root: Path, plan: dict, run: dict, job_records: list[dict], resour
             "gpu_samples": sampled}
 
 
-def run(root: Path) -> dict:
+def run(root: Path, *, train_only: bool = False) -> dict:
     protocol = read(root / "protocol.json")
     ledger_path = root / "job-submissions.jsonl"
     with ledger_path.open() as stream:
         ledger = [json.loads(line) for line in stream]
     totals, resources = accounting(ledger, protocol["compute"]["cpus_per_gpu"])
-    if any(resources.get(row["job"], {}).get("state") not in TERMINAL for row in ledger):
-        raise ValueError("Wait for complete Slurm accounting before finalizing the resource audit")
     train_jobs = [row for row in ledger if row["stage"] == "train"]
-    starts = job_starts(train_jobs)
-    cpu = actual_cpu_seconds(ledger)
+    for row in train_jobs if train_only else ledger:
+        if resources.get(row["job"], {}).get("state") not in TERMINAL:
+            raise ValueError("Wait for complete Slurm accounting before finalizing the resource audit")
     amendment = root / "roster-recovery/manifest.json"
     recoveries = read(amendment)["branches"] if amendment.exists() else {}
-    audits = {}
-    for record in protocol["runs"]:
-        name = record["name"]
-        allocations = [row for row in train_jobs if row["item"] == name]
-        recovery = recoveries.get(name)
-        if recovery is not None and allocations[-1]["roster_recovery"]["sha256"] != reference(amendment)["sha256"]:
-            raise ValueError(f"{name}: zero-decision startup recovery changed after submission")
-        audits[name] = audit_run(root, protocol, record, allocations, resources, starts, recovery)
+    audit_path = root / "training-lifetimes.json"
+    audit_identity = {
+        "protocol": reference(root / "protocol.json"),
+        "train_allocations_sha256": object_sha256([row | resources[row["job"]] for row in train_jobs]),
+        "roster_recovery": reference(amendment) if recoveries else None,
+    }
+    if audit_path.exists():
+        saved = read(audit_path)
+        if any(saved[key] != value for key, value in audit_identity.items()):
+            raise ValueError("The audited training inputs changed")
+        audits = saved["runs"]
+    else:
+        starts = job_starts(train_jobs)
+        audits = {}
+        for record in protocol["runs"]:
+            name = record["name"]
+            allocations = [row for row in train_jobs if row["item"] == name]
+            recovery = recoveries.get(name)
+            if recovery is not None and allocations[-1]["roster_recovery"]["sha256"] != reference(amendment)["sha256"]:
+                raise ValueError(f"{name}: zero-decision startup recovery changed after submission")
+            audits[name] = audit_run(root, protocol, record, allocations, resources, starts, recovery)
+        freeze(audit_path, audit_identity | {"runs": audits})
     if sum(row["stops"]["d1m"]["decision_stop"] for row in audits.values()) != protocol["training_decisions"]:
         raise ValueError("Generated environment decisions exceed or fall short of the fixed matrix")
+    if train_only:
+        return {"runs": audits}
+    cpu = actual_cpu_seconds(ledger)
     stages = {}
     for item in ledger:
         actual = resources[item["job"]]
@@ -233,6 +250,7 @@ def run(root: Path) -> dict:
             group["actual_cpu_seconds"] += cpu[item["job"]]
             group["allocations_with_cpu_measurement"] += 1
     notice = {"protocol": reference(root / "protocol.json"), "ledger": reference(ledger_path), "totals": totals,
+              "training_lifetimes": reference(audit_path),
               "by_route_and_stage": stages, "runs": audits}
     freeze(root / "training-audit.json", notice)
     return notice
@@ -242,9 +260,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("continuation_root", type=Path)
     parser.add_argument("--boundary-only", action="store_true")
+    parser.add_argument("--training-only", action="store_true")
     args = parser.parse_args()
     if args.boundary_only:
         torch.set_num_threads(2)
         print(len(audit_boundary(args.continuation_root)["exact_100k_stops"]))
+    elif args.training_only:
+        print(len(run(args.continuation_root, train_only=True)["runs"]))
     else:
         print(json.dumps(run(args.continuation_root)["totals"]))
