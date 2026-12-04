@@ -31,7 +31,8 @@ def audit_boundary(root: Path) -> dict:
     cfg = load_config(c["training_config"]["path"])
     vocab, catalog = load_vocab(cfg)
     tokenizer = Tokenizer(vocab, cfg.tokenizer)
-    learner = Learner(build_net(cfg, tokenizer, catalog), tokenizer, cfg.ppo, device="cpu")
+    learner = Learner(build_net(cfg, tokenizer, catalog), tokenizer, cfg.ppo, device="cpu",
+                      fast=False, graphs=False)
     ids = optimizer_parameter_ids(learner, parent["optimizer"])
     del learner
     manifest = read(Path(c["parameter_manifest"]["path"]))
