@@ -228,9 +228,12 @@ class RolloutStats:
     censored_loss_steps: int = 0
     win_steps: int = 0  # all steps of won / lost episodes (the denominators)
     loss_steps: int = 0
+    mode_drops: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, int]:
-        return asdict(self)
+        fields = asdict(self)
+        mode_drops = fields.pop("mode_drops")
+        return {**fields, **mode_drops}
 
 
 @dataclass
@@ -764,7 +767,13 @@ class RolloutStore:
         if self.barrier is not None and not tr.scout and tr.meta.fork_group > 0:
             self.barrier.member_done(tr.meta.fork_group)
         setattr(tr.stats, reason, getattr(tr.stats, reason) + 1)
-        tr.stats.steps_dropped += tr.n_steps - tr.released
+        dropped = tr.n_steps - tr.released
+        tr.stats.steps_dropped += dropped
+        if dropped:
+            combat = sum(facts.in_combat for facts in tr.facts[tr.released:tr.n_steps])
+            for mode, count in (("combat", combat), ("macro", dropped - combat)):
+                key = f"{reason}_{mode}_steps_dropped"
+                tr.stats.mode_drops[key] = tr.stats.mode_drops.get(key, 0) + count
         if tr.released > tr.base:
             tr.stats.aborted_after_release += 1
 
@@ -1266,13 +1275,36 @@ class SegmentRing:
     iteration of at least ``min_samples`` samples, oldest first.
     """
 
-    def __init__(self, capacity_samples: int = 1 << 20) -> None:
+    def __init__(self, capacity_samples: int = 1 << 20, *, track_modes: bool = False) -> None:
         self.capacity = capacity_samples
         self.stats = RingStats()
         self._q: deque[Segment] = deque()
         self._n = 0
         self._input_finished = False
         self._cv = threading.Condition()
+        self._mode_counts = ({reason: dict.fromkeys(("combat", "macro", "unobserved"), 0)
+                              for reason in ("received", "taken", "capacity_dropped", "stale_dropped")}
+                             if track_modes else None)
+
+    def mode_counts(self) -> dict[str, dict[str, int]] | None:
+        with self._cv:
+            if self._mode_counts is None:
+                return None
+            counts = {reason: modes.copy() for reason, modes in self._mode_counts.items()}
+            counts["queued"] = {mode: total - sum(counts[reason][mode] for reason in
+                                                ("taken", "capacity_dropped", "stale_dropped"))
+                                for mode, total in counts["received"].items()}
+            return counts
+
+    def _count_modes(self, reason: str, seg: Segment) -> None:
+        assert self._mode_counts is not None
+        counts = self._mode_counts[reason]
+        if len(seg.combat_id) != len(seg):
+            counts["unobserved"] += len(seg)
+            return
+        combat = int(np.count_nonzero(seg.combat_id >= 0))
+        counts["combat"] += combat
+        counts["macro"] += len(seg) - combat
 
     def __len__(self) -> int:
         return len(self._q)
@@ -1289,10 +1321,14 @@ class SegmentRing:
             self._n += len(seg)
             self.stats.put_segments += 1
             self.stats.put_samples += len(seg)
+            if self._mode_counts is not None:
+                self._count_modes("received", seg)
             while self._n > self.capacity and len(self._q) > 1:
                 old = self._q.popleft()
                 self._n -= len(old)
                 self.stats.evicted_samples += len(old)
+                if self._mode_counts is not None:
+                    self._count_modes("capacity_dropped", old)
             self._cv.notify_all()
 
     def finish_input(self) -> None:
@@ -1343,10 +1379,21 @@ class SegmentRing:
                     got += len(seg)
             self._n -= got
             self.stats.taken_samples += got
+            if self._mode_counts is not None:
+                for seg in out:
+                    self._count_modes("taken", seg)
             return out
 
     def _evict_stale(self, min_version: int) -> None:
-        keep = deque(s for s in self._q if s.version_min >= min_version)
+        if self._mode_counts is None:
+            keep = deque(seg for seg in self._q if seg.version_min >= min_version)
+        else:
+            keep = deque()
+            for seg in self._q:
+                if seg.version_min >= min_version:
+                    keep.append(seg)
+                else:
+                    self._count_modes("stale_dropped", seg)
         dropped = self._n - sum(len(s) for s in keep)
         if dropped:
             self._q = keep

@@ -1653,7 +1653,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         if ls.backpressure == "drop_oldest":
             seg_ring.capacity = high
     else:
-        seg_ring = SegmentRing(high if ls.backpressure == "drop_oldest" else ls.ring_capacity_samples)
+        seg_ring = SegmentRing(high if ls.backpressure == "drop_oldest" else ls.ring_capacity_samples,
+                               track_modes=ls.mode_diagnostics)
         rings = [ShmRing.attach(spec, conn) for spec, conn in channels]
         recv_thread = threading.Thread(target=_receive_segments, args=(rings, seg_ring, recv_stop, backlog),
                                        daemon=True, name="segment-receiver")
@@ -1668,7 +1669,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
             milestone[0] = milestone_index(learner.updates, ls.milestone_every_updates)
             learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=extra)
         msg_q.put(("checkpoint", 0, {"path": str(ckpt), "version": learner.version, "updates": learner.updates,
-                                     "samples_seen": learner.samples_seen, "reason": reason, **more}))
+                                     "samples_seen": learner.samples_seen, "reason": reason,
+                                     **({"ring_modes": seg_ring.mode_counts()} if ls.mode_diagnostics else {}), **more}))
 
     prof = None
     if os.environ.get("SPIRE_PROFILE_LEARNER"):  # diagnostics: cProfile of the learner loop
@@ -1716,6 +1718,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
             t_wait = 0.0
             m["ring"] = seg_ring.stats.as_dict()
             m["ring_samples"] = seg_ring.n_samples
+            if ls.mode_diagnostics:
+                m["ring_modes"] = seg_ring.mode_counts()
             m["backpressure"] = ls.backpressure
             m["acting_weights"] = ls.acting_weights
             if rings:
@@ -2231,6 +2235,7 @@ class Aggregator:
     def emit_train(self, interval: float) -> None:
         reps, self._reports = self._reports, []
         dec = sum(r["decisions"] for r in reps)
+        combat_dec = sum(r["counters"].get("combat_decisions", 0) for r in reps)
         reopens = sum(r["counters"]["card_offer_reopens"] for r in reps)
         cycle_decisions = sum(r["counters"]["cycle_ban_decisions"] for r in reps)
         stage = {k: sum(r["stage_ns"].get(k, 0) for r in reps) for k in (reps[0]["stage_ns"] if reps else {})}
@@ -2295,6 +2300,7 @@ class Aggregator:
             sample_kind_version=self.last_learner.get("version"),
             version=t["version"], updates=t["updates"], samples_seen=t["samples_seen"],
             decisions_per_s=dec / span if span > 0 else 0.0, games_per_hour=games / span * 3600 if span > 0 else 0.0,
+            generated_decisions_by_mode={"combat": combat_dec, "macro": dec - combat_dec},
             decisions_by_origin=by_origin,
             decisions_per_s_trained=(dec - scout + scout_combat - con_harv) / span if span > 0 else 0.0,
             stage_us=stage_us_per_decision(stage, dec) if dec else {},
@@ -2405,7 +2411,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "lr", "samples", "version", "updates", "samples_seen", "staleness_mean", "staleness_max",
             "segment_staleness_hist", "return_mean", "value_mean", "reward_mean", "adv_std", "frac_single_action",
             "sample_counts_by_kind", "sample_share_by_kind", "mode_samples", "optimization_modes",
-            "time_prep", "time_train", "samples_per_s", "wait_s", "ring", "ring_samples", "transfer", "cuda_mem_mb",
+            "time_prep", "time_train", "samples_per_s", "wait_s", "ring", "ring_samples", "ring_modes", "transfer", "cuda_mem_mb",
             "early_stop", "epochs_done", "lag_s", "fast_path", "stepper", "advice", "taste", "calc_gate", "ahead_gate",
             "kickstart",
             "beh_temp_mean", "entropy_beh_combat", "entropy_base_combat", "combat_policy_samples", "rules", "critic",
@@ -2716,7 +2722,7 @@ class Supervisor:
         stop = threading.Event()
         msg_q: queue.Queue[Any] = queue.Queue()
         cfg_d = config_dict(cfg)
-        ring = SegmentRing(cfg.learner.ring_capacity_samples)
+        ring = SegmentRing(cfg.learner.ring_capacity_samples, track_modes=cfg.learner.mode_diagnostics)
         backlog = RingBacklog(ring)
         lbeat = Beat()
         errors: list[BaseException] = []

@@ -365,6 +365,9 @@ def test_store_force_release_then_abort(R: dict[str, int], rooms: RoomIds) -> No
     st = store.stats
     assert st.aborted_after_release == 1 and st.steps_dropped == 30 - released
     assert st.steps_released + st.steps_dropped == st.steps_added
+    combat_dropped = sum(row.in_combat for row in facts[released:-1])
+    assert st.as_dict()["aborted_combat_steps_dropped"] == combat_dropped
+    assert st.as_dict()["aborted_macro_steps_dropped"] == st.steps_dropped - combat_dropped
 
 
 @pytest.mark.parametrize("reason", [TerminalReason.DECISION_CAP, TerminalReason.COMBAT_TURN_CAP])
@@ -436,14 +439,23 @@ def seg_of(n: int, version: int) -> Segment:
 
 
 def test_ring_take_evict_and_staleness() -> None:
-    ring = SegmentRing(capacity_samples=30)
+    ring = SegmentRing(capacity_samples=30, track_modes=True)
     for v in range(5):
-        ring.put(seg_of(10, v))
+        segment = seg_of(10, v)
+        segment.combat_id[:v + 1] = 0
+        ring.put(segment)
     assert ring.n_samples == 30 and ring.stats.evicted_samples == 20
     assert ring.take(40, timeout=0.01) is None and ring.n_samples == 30
     got = ring.take(15, current_version=5, max_staleness=2)
     assert got is not None and [s.version_min for s in got] == [3, 4]  # version 2 is 3 behind: dropped
     assert ring.stats.stale_dropped_samples == 10 and ring.n_samples == 0
+    assert ring.mode_counts() == {
+        "received": {"combat": 15, "macro": 35, "unobserved": 0},
+        "taken": {"combat": 9, "macro": 11, "unobserved": 0},
+        "capacity_dropped": {"combat": 3, "macro": 17, "unobserved": 0},
+        "stale_dropped": {"combat": 3, "macro": 7, "unobserved": 0},
+        "queued": {"combat": 0, "macro": 0, "unobserved": 0},
+    }
     with pytest.raises(ValueError):
         ring.take(1, max_staleness=1)
 

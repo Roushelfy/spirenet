@@ -57,6 +57,8 @@ class ModeDiagnostics:
         self.initial = {id(p): p.detach().clone() for params in self.parameters.values() for p in params}
         self.backward = np.zeros((len(in_combat), len(OBJECTIVES)), dtype=np.int32)
         self.applied = np.zeros_like(self.backward)
+        self.value_only_backward = np.zeros(len(in_combat), dtype=np.int32)
+        self.value_only_applied = np.zeros_like(self.value_only_backward)
         self.pending: list[tuple[np.ndarray, np.ndarray]] = []
         self.policy_stats: dict[bool, list[np.ndarray]] = {False: [], True: []}
         self.loss_sums = np.zeros((2, len(LOSS_TERMS)), dtype=np.float64)
@@ -71,6 +73,7 @@ class ModeDiagnostics:
         stats = torch.stack(tuple(statistics), dim=1).detach().float().cpu().numpy()
         contributions = torch.stack(tuple(losses), dim=1).detach().float().cpu().numpy()
         self.backward[rows] += mask
+        self.value_only_backward[rows] += mask[:, 1] & ~mask[:, 0]
         self.pending.append((rows, mask))
         for mode in (False, True):
             selected = self.mode[rows] == mode
@@ -93,6 +96,7 @@ class ModeDiagnostics:
             for rows, masks in self.pending:
                 applied_rows = applied_modes[self.mode[rows].astype(np.intp)]
                 self.applied[rows] += masks & applied_rows[:, None]
+                self.value_only_applied[rows] += applied_rows & masks[:, 1] & ~masks[:, 0]
             self.applied_loss_sums[applied_modes] += self.pending_loss_sums[applied_modes]
         self.pending.clear()
         self.pending_loss_sums.fill(0)
@@ -127,6 +131,12 @@ class ModeDiagnostics:
                 "backward_exposures": dict(zip(OBJECTIVES, rows.sum(axis=0).tolist())),
                 "unique_applied": dict(zip(OBJECTIVES, np.count_nonzero(applied, axis=0).tolist())),
                 "applied_exposures": dict(zip(OBJECTIVES, applied.sum(axis=0).tolist())),
+                "value_only": {
+                    "unique_backward": int(np.count_nonzero(self.value_only_backward[mask])),
+                    "backward_exposures": int(self.value_only_backward[mask].sum()),
+                    "unique_applied": int(np.count_nonzero(self.value_only_applied[mask])),
+                    "applied_exposures": int(self.value_only_applied[mask].sum()),
+                },
                 "weighted_loss_sums": dict(zip(LOSS_TERMS, self.loss_sums[mode_index].tolist())),
                 "applied_weighted_loss_sums": dict(zip(LOSS_TERMS, self.applied_loss_sums[mode_index].tolist())),
                 "advantage_input": distribution(self.advantage[mask]),

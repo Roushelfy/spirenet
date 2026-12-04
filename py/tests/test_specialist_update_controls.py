@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 
 import numpy as np
 import pytest
 import torch
 
-from spire.learner import Learner, PPOConfig, _Accum
+from spire.learner import FileWeightPublisher, FileWeightSource, Learner, PPOConfig, _Accum
 from spire.mode_diagnostics import ModeDiagnostics
 from spire.proto import parse_frame
 from spire.rollout import SegmentEnd, build_batch
@@ -136,6 +137,9 @@ def test_expert_kl_uses_policy_rows_and_value_only_expert_keeps_stepping(vocab, 
     assert combat["approximate_kl"]["count"] == 1
     assert macro["approximate_kl"]["count"] == 0 and macro["approximate_kl"]["mean"] is None
     assert macro["applied_exposures"]["policy"] == 0 and macro["applied_exposures"]["value"] == 1
+    assert macro["value_only"] == dict.fromkeys(
+        ("unique_backward", "backward_exposures", "unique_applied", "applied_exposures"), 1
+    )
     combat_scale = min(1., learner.cfg.kl_lr_target / combat["approximate_kl"]["mean"])
     assert lrs["combat"] == pytest.approx([learner.cfg.lr * combat_scale] * len(lrs["combat"]))
     assert lrs["macro"] == pytest.approx([learner.cfg.lr] * len(lrs["macro"]))
@@ -148,3 +152,42 @@ def test_expert_kl_uses_policy_rows_and_value_only_expert_keeps_stepping(vocab, 
     minibatch(resumed, rb)
     for name in ("combat", "macro"):
         torch.testing.assert_close(capture_part(resumed, name), capture_part(learner, name), rtol=0, atol=0)
+
+
+def test_pair_clock_metadata_and_lag_survive_resume(vocab, gen, tmp_path):
+    learner = learner_with_pair(vocab)
+    directory = tmp_path / "published"
+    learner.publisher = FileWeightPublisher(directory)
+    learner.version = 3
+    learner.expert_ema_steps = {"combat": 5, "macro": 1}
+    learner.publish()
+    learner.version = 4
+    learner.expert_ema_steps = {"combat": 7, "macro": 1}
+    learner.publish()
+    pointer = json.loads((directory / "LATEST").read_text())
+    publication = torch.load(directory / pointer["file"], weights_only=True)
+    assert pointer["version"] == publication["version"] == 4
+    assert pointer["expert_ema_steps"] == publication["expert_ema_steps"] == {"combat": 7, "macro": 1}
+    version, weights = FileWeightSource(directory).poll(3)
+    assert version == 4
+    torch.testing.assert_close(weights, learner.acting_state_dict())
+
+    rb = rollout(learner, gen, ("combat", "macro", "combat", "macro"))
+    rb.staleness[:] = [1, 0, 2, 1]
+    kept = np.array([0, 1, 2])
+    policy_keep = np.array([True, False, True, True])
+    expected = learner._mode_inputs(rb, rb.in_combat, kept, policy_keep)
+    combat, macro = expected["modes"]["combat"], expected["modes"]["macro"]
+    assert combat["accepted_rows"] == combat["older_pair_version_rows"] == 2
+    assert combat["expert_clock_unobserved_rows"] == 1
+    assert combat["pair_version_lag"]["mean"] == 1.5
+    assert combat["expert_update_clock_lag"]["combat"]["mean"] == 2.0
+    assert combat["expert_update_clock_lag"]["macro"]["mean"] == 0.0
+    assert macro["matched_pair_version_rows"] == macro["confidence_dropped_rows"] == 1
+    assert macro["confidence_policy_filtered_rows"] == 1
+
+    checkpoint = tmp_path / "learner.pt"
+    learner.save(checkpoint)
+    restored = learner_with_pair(vocab)
+    restored.load(checkpoint)
+    assert restored._mode_inputs(rb, rb.in_combat, kept, policy_keep) == expected

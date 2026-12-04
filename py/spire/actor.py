@@ -1450,6 +1450,7 @@ row (another card), CANCEL, CONFIRM while the rule selects a card (fewer than al
 @dataclass
 class ActorCounters:
     decisions: int = 0
+    combat_decisions: int = 0
     card_offer_reopens: int = 0
     cycle_ban_decisions: int = 0
     cycle_ban_all_banned: int = 0
@@ -2445,6 +2446,7 @@ class Actor:
             env.last_facts = fa
             env.last_frame = f
             if fa.in_combat:
+                self.counters.combat_decisions += 1
                 env.last_combat = f
         self.actions.add(kinds, verbs, ent if sel is None else ent[sel])
         t3 = time.perf_counter_ns()

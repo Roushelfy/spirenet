@@ -17,4 +17,8 @@ Minibatch telemetry records the accepted expert names, each accepted group's eff
 
 Checkpoints preserve the chosen control, both online and EMA experts, AdamW states, expert EMA clocks, and RNG. The default control keeps the older checkpoint configuration format. Weight publication continues to swap the pair at the learner-update boundary.
 
+Each published file carries one pair version and both expert EMA clocks. Learner metrics measure the acting pair's version lag and each expert's optimizer-clock lag against the clocks at the start of the update. A row whose older publication metadata is unavailable contributes to the pair-version count and to the unobserved expert-clock count. The small publication history is saved with the training checkpoint.
+
+Actor reports count generated decisions by public mode and record tracked trajectory drops by reason and mode. Learner and checkpoint reports include the ring's received, accepted, stale-dropped, capacity-dropped and queued counts for the current process lifetime. Learner admission reports confidence-filtered rows separately from rows admitted with an older pair version. The value-only ledger counts backward and applied exposures for rows with a value objective and without a policy objective.
+
 The implementation follows the [C specialist improvement plan](https://github.com/Roushelfy/spire-advisor/blob/c94691e27893faef3cc8a004540dcd6696b3917d/docs/experiments/c-specialist-improvement-plan.md).

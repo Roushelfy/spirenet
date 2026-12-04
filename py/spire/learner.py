@@ -49,7 +49,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, parse_advice
-from .mode_diagnostics import ModeDiagnostics
+from .mode_diagnostics import ModeDiagnostics, distribution
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
@@ -368,6 +368,9 @@ class WeightPublisher(ABC):
     @abstractmethod
     def publish(self, state_dict: Mapping[str, Tensor], version: int) -> None: ...
 
+    def publish_pair(self, state_dict: Mapping[str, Tensor], version: int, expert_ema_steps: Mapping[str, int]) -> None:
+        self.publish(state_dict, version)
+
 
 class WeightSource(ABC):
     """Actor side: fetch acting weights newer than the ones held."""
@@ -399,15 +402,22 @@ class FileWeightPublisher(WeightPublisher):
         self.keep = max(1, keep)
         self.dtype = dtype
 
-    def publish(self, state_dict: Mapping[str, Tensor], version: int) -> None:
+    def publish_pair(self, state_dict: Mapping[str, Tensor], version: int, expert_ema_steps: Mapping[str, int]) -> None:
+        self.publish(state_dict, version, expert_ema_steps=expert_ema_steps)
+
+    def publish(self, state_dict: Mapping[str, Tensor], version: int, *,
+                expert_ema_steps: Mapping[str, int] | None = None) -> None:
         sd = {k: (v.detach().to("cpu", self.dtype) if self.dtype is not None and v.is_floating_point()
                   else v.detach().cpu()) for k, v in state_dict.items()}
         name = f"acting-{version:010d}.pt"
         tmp = self.dir / (name + ".tmp")
-        torch.save({"version": version, "state_dict": sd}, tmp)
+        metadata: dict[str, Any] = {"version": version}
+        if expert_ema_steps is not None:
+            metadata["expert_ema_steps"] = dict(expert_ema_steps)
+        torch.save({**metadata, "state_dict": sd}, tmp)
         _retry(lambda: os.replace(tmp, self.dir / name))
         ptr = self.dir / "LATEST.tmp"
-        ptr.write_text(json.dumps({"version": version, "file": name}), encoding="utf-8")
+        ptr.write_text(json.dumps({**metadata, "file": name}), encoding="utf-8")
         _retry(lambda: os.replace(ptr, self.dir / "LATEST"))
         # Files newer than this version were left by a run that went past the checkpoint being
         # resumed: they would sort after (and so evict) every new file until the version caught up.
@@ -899,6 +909,7 @@ class Learner:
 
             self.opt = ExpertOptimizers(model, expert_optimizer)
             self.expert_ema_steps = {name: 0 for name in model.experts}
+            self.expert_clock_history: dict[int, dict[str, int]] = {}
         elif cfg.critic is not None:
             assert isinstance(model, SpireNet) and model.critic is not None, "ppo.critic needs model.critic"
             groups = critic_mod.optimizer_groups(
@@ -1139,6 +1150,17 @@ class Learner:
         """Count and refuse steps acted with weights newer than the learner's (negative staleness)."""
         future = sum(int(np.count_nonzero(s.policy_version > self.version)) for s in segments)
         self.negative_staleness_samples += future
+        if future and self.mode_diagnostics:
+            combat = macro = 0
+            for segment in segments:
+                if len(segment.combat_id) == len(segment):
+                    rejected = segment.policy_version > self.version
+                    combat += int(np.count_nonzero(rejected & (segment.combat_id >= 0)))
+                    macro += int(np.count_nonzero(rejected & (segment.combat_id < 0)))
+            raise AssertionError(
+                f"negative staleness: {future} samples newer than learner version {self.version}; "
+                f"combat={combat}, macro={macro}, unobserved={future - combat - macro}"
+            )
         assert future == 0, (f"negative staleness: {future} samples have policy versions newer than "
                              f"learner version {self.version}")
 
@@ -1231,6 +1253,7 @@ class Learner:
         self.model.train()
         stats: _Accum
         diagnostics = None
+        diagnostic_inputs = None
         pf_fast: np.ndarray | None = None
         if blk is not None:
             stats = self._facc
@@ -1297,6 +1320,7 @@ class Learner:
                          if isinstance(self.model, RoutedSpireNet) else rb.in_combat)
                 diagnostics = ModeDiagnostics(self.model, modes, self._policy_advantages(rb, actual_pb),
                                               tens.adv, rb.returns)
+                diagnostic_inputs = self._mode_inputs(rb, modes, rows, pol_keep)
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
                      torch.as_tensor(self._critic_targets(rb)).to(self.device, torch.float32))
@@ -1325,6 +1349,14 @@ class Learner:
         metrics = stats.result()
         if diagnostics is not None:
             metrics["optimization_modes"] = diagnostics.result()
+            assert diagnostic_inputs is not None
+            metrics["optimization_modes"]["input"] = diagnostic_inputs
+            if isinstance(self.model, RoutedSpireNet):
+                metrics["optimization_modes"]["published_pair"] = {
+                    "version": self.version,
+                    "expert_ema_steps": dict(self.expert_ema_steps),
+                    "published": self.publisher is not None,
+                }
         if exit_metrics is not None:
             metrics.update(exit_metrics)
         if cfg.kickstart.on:
@@ -2770,6 +2802,46 @@ class Learner:
             "return_std_running": math.sqrt(self.ret_moments.var) if self.cfg.normalize_returns else None,
         }
 
+    def _mode_inputs(self, rb: RolloutBatch, in_combat: np.ndarray, rows: np.ndarray,
+                     policy_keep: np.ndarray | None) -> dict[str, Any]:
+        """Account for learner admission and policy age at the start of this update."""
+        accepted = np.zeros(len(rb), dtype=bool)
+        accepted[rows] = True
+        multi_action = rb.n_legal > 1
+        policy_filtered = (multi_action & ~policy_keep if policy_keep is not None
+                           else np.zeros(len(rb), dtype=bool))
+        output: dict[str, Any] = {"learner_pair_version": self.version, "modes": {}}
+        for mode, incoming in (("combat", in_combat), ("macro", ~in_combat)):
+            selected = incoming & accepted
+            lag = rb.staleness[selected]
+            output["modes"][mode] = {
+                "incoming_rows": int(incoming.sum()),
+                "accepted_rows": int(selected.sum()),
+                "confidence_dropped_rows": int((incoming & ~accepted).sum()),
+                "confidence_policy_filtered_rows": int((selected & policy_filtered).sum()),
+                "matched_pair_version_rows": int(np.count_nonzero(lag == 0)),
+                "older_pair_version_rows": int(np.count_nonzero(lag > 0)),
+                "pair_version_lag": distribution(lag),
+            }
+            if isinstance(self.model, RoutedSpireNet):
+                versions, counts = np.unique(self.version - lag, return_counts=True)
+                known_clocks, observed_counts = [], []
+                for version, count in zip(versions, counts):
+                    clocks = (self.expert_ema_steps if version == self.version
+                              else self.expert_clock_history.get(int(version)))
+                    if clocks is not None:
+                        known_clocks.append(clocks)
+                        observed_counts.append(count)
+                output["modes"][mode]["expert_update_clock_lag"] = {
+                    name: distribution(np.repeat([clock - previous[name] for previous in known_clocks],
+                                                 np.asarray(observed_counts, dtype=np.int64)))
+                    for name, clock in self.expert_ema_steps.items()
+                }
+                output["modes"][mode]["expert_clock_unobserved_rows"] = int(len(lag) - sum(observed_counts))
+        if isinstance(self.model, RoutedSpireNet):
+            output["learner_expert_ema_steps"] = dict(self.expert_ema_steps)
+        return output
+
     # ------------------------------------------------------------------ weights / checkpoints
     def acting_state_dict(self) -> dict[str, Tensor]:
         """CPU copy of the weights actors act with (one device->host copy per dtype): the online weights, or with
@@ -2779,7 +2851,12 @@ class Learner:
     def publish(self) -> None:
         if self.publisher is None:
             raise RuntimeError("no publisher configured")
-        self.publisher.publish(self.acting_state_dict(), self.version)
+        acting = self.acting_state_dict()
+        if isinstance(self.model, RoutedSpireNet):
+            self.publisher.publish_pair(acting, self.version, self.expert_ema_steps)
+            self.expert_clock_history[self.version] = dict(self.expert_ema_steps)
+        else:
+            self.publisher.publish(acting, self.version)
 
     def state(self) -> dict[str, Any]:
         rng: dict[str, Any] = {"torch": torch.get_rng_state(), "numpy": self.rng.bit_generator.state}
@@ -2790,6 +2867,8 @@ class Learner:
                                     "negative_staleness_samples": self.negative_staleness_samples}
         if isinstance(self.model, RoutedSpireNet):
             counters["expert_ema_steps"] = dict(self.expert_ema_steps)
+            if self.expert_clock_history:
+                counters["expert_clock_history"] = dict(self.expert_clock_history)
         if self.cfg.kickstart.on:  # schedule position, phase, release and the teacher's identity (never its weights)
             counters["kickstart"] = {"u": self.kick_u, "teacher": self.cfg.kickstart.teacher,
                                      "teacher_sha256": self.teacher_sha256, "phase": self.cfg.kickstart.phase,
@@ -3130,6 +3209,9 @@ class Learner:
         self.ema_steps = int(c.get("ema_steps", 1 << 30))  # older checkpoints: warm-up long over
         if isinstance(self.model, RoutedSpireNet):
             self.expert_ema_steps = {name: int(c["expert_ema_steps"][name]) for name in self.model.experts}
+            self.expert_clock_history = {
+                int(version): dict(clocks) for version, clocks in c.get("expert_clock_history", {}).items()
+            }
         ks = self.cfg.kickstart
         if "kickstart" in c:  # a kickstarted run: the same teacher, the schedule continues (or is over)
             kc = c["kickstart"]
