@@ -73,7 +73,9 @@ def verify(fork_dir: Path, output: Path, fixtures: Path, suite: str) -> dict:
         "param_groups": [saved | {"lr": rate["next_update_lr"]}
                          for saved, rate in zip(saved_groups, rates, strict=True)]
     }
-    report["restored_learning_rates"] = rates
+    report["restored_learning_rates"] = [
+        {key: float(value) for key, value in group.items()} for group in rates
+    ]
     report["parent_exact_tensors"] = require_equal(expected_optimizer, restored["optimizer"], "optimizer") + sum(
         require_equal(parent[key], restored[key], key) for key in RESTORED if key != "optimizer"
     )
