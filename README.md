@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-**Research branch:** see the [next-stage win-rate plan](docs/WINRATE_RESEARCH_PLAN.md) for the combat/macro experiment follow-up, execution order, and candidate directions.
+**Research branch:** see the [C-focused win-rate plan](docs/WINRATE_RESEARCH_PLAN.md) for independent combat/macro training, goals, bounded experiments, and the next execution steps.
 
 SpireNet is a reinforcement-learning agent for *Slay the Spire 2*. It plays Ascension 10, including the
 act-3 double boss, from the information a human player can see. The policy is an entity transformer trained

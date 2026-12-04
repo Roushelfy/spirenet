@@ -1,54 +1,101 @@
-# Win-rate research: next execution phase
+# C-focused win-rate research: execution handoff
 
-**Status:** planned, following the completed A0/A1/B/C comparison.
+**Status:** proposed next phase; this documentation change does not implement features or launch jobs.
 **Updated:** 2026-12-04 (America/New_York).
 **Branch:** `research/combat-macro-policy`.
-**Audited implementation:** `18ca38da759221afed537abfbac62b533fead8e8`.
+**Reviewed implementation:** `aa669da36b01fd9918cde0a29960aae321cbe5c6`.
 
-The authoritative next-stage plan is maintained in the advisor research branch:
+The authoritative plan is **[C-focused research: improve the independent combat/macro pair](https://github.com/Roushelfy/spire-advisor/blob/research/combat-macro-policy/docs/experiments/c-specialist-improvement-plan.md)**. Its immutable snapshot for this handoff is [advisor commit `c94691e`](https://github.com/Roushelfy/spire-advisor/blob/c94691e27893faef3cc8a004540dcd6696b3917d/docs/experiments/c-specialist-improvement-plan.md). Record that plan revision and the actual implementation SHA in each study.
 
-**[Win-rate improvement: detailed plan, goals, experiment budgets, and exploration directions](https://github.com/Roushelfy/spire-advisor/blob/research/combat-macro-policy/docs/experiments/winrate-improvement-plan.md)**.
+## Research decision and starting point
 
-The plan snapshot accompanying this handoff is [advisor commit `7367eaa`](https://github.com/Roushelfy/spire-advisor/blob/7367eaa45c509a0325399adcf7398dde67996039/docs/experiments/winrate-improvement-plan.md). Use the branch link above for later revisions and record the exact plan commit used by each study.
+Following the user's direction, keep **C: two complete, independent combat and macro actors** as the main route. All new innovation, replication, and challenger slots belong to C. A0 and the previously selected A1-LR25 are frozen references; a stronger A1 development score does not take a C slot. Failure retires a recipe rather than automatically ending C research.
 
-The [completed comparison](https://github.com/Roushelfy/spire-advisor/blob/d2a155548833d4373ede6c926382b5a005c68954/docs/experiments/combat-macro-policy.md#11-completed-ironclad-a10-comparison) reported C 1.23 percentage points below A1. The next phase optimizes complete-run wins; it does not require an independent-expert solution. Keep the original result and artifacts intact.
+Maintain separate deployment and research incumbents: A0 stays deployed until fresh confirmation supports C, while the best development-selected C pair advances the research. Complete-run wins are the objective. Damage, potion use, growth, KL, and value calibration explain behavior but do not replace the outcome.
 
-## Execute in this order
+The [completed broad confirmation](https://github.com/Roushelfy/spire-advisor/blob/80db2d262e6d38ad2cfa3df06a01713b7e6ac829/docs/experiments/winrate-confirmation.md) reported A0 86.78% and A1-LR25 86.61% on 13,312 seeds; the paired -0.17 pp interval included zero. The [broad screen](https://github.com/Roushelfy/spire-advisor/blob/80db2d262e6d38ad2cfa3df06a01713b7e6ac829/docs/experiments/winrate-screening.md) only tested C-ref and combat-only half LR, then advanced single-model recipes. Half-LR C already has negative, uncertain evidence; do not relabel it as an untried remedy.
 
-1. **Reconstruct the existing evidence.** Materialize/hash-check `runs/formal-20261204/` summaries, protocol, selection, panel/shard outcomes, pairing/retry audit, and all nine runs' resolved configurations and metrics. Reproduce the reported differences before spending on another large comparison.
-2. **Verify real-checkpoint integration.** Use actual S49/Host/public inputs for C and A1-wrapper parity, fixed-replay checkpoint resume, and CUDA Graph weight-publication checks. Synthetic tests alone do not supply this evidence.
-3. **Complete the training ledger.** Reuse current `mode_samples`/`experts` fields; add per-expert KL/clip/loss/gradient/LR/displacement and actual unique-row/exposure counts. `samples_seen` is an input-row count, not proof that all rows were backpropagated.
-4. **Diagnose behavior by composition.** Compare A1/A1, C-combat/A1-macro, A1-combat/C-macro, and C/C for the three existing training seeds. Use a registered 256-game subset of the opened panel; matching archived reference games can be reused. Two mixed pairs require 1,536 new games. Review paired failures and value handoffs.
-5. **Register a bounded screen.** Select at most six configurations including their required controls. The canonical plan proposes two seeds and 0.5M decisions per run, followed by at most three recipes including all required controls at three seeds and 2M decisions. Reduce candidate count when controls differ. These are proposed budgets, not completed jobs.
-6. **Replicate and select.** Extend the finalist/control to five seeds, retain all results, and select exact checkpoint/inference identities on development data. Longer training is conditional on useful learning curves.
-7. **Confirm on new seeds.** Freeze one deployable challenger, the strongest distinct eligible reference, and A0 before opening a new sealed panel. A single-model control can itself win and become the challenger; it must not be required to beat itself. The primary question concerns those fixed policies; an average-training-method claim is a separate, more expensive analysis.
+The [previous general plan](https://github.com/Roushelfy/spire-advisor/blob/80db2d262e6d38ad2cfa3df06a01713b7e6ac829/docs/experiments/winrate-improvement-plan.md) is historical. The new C plan replaces its cross-architecture selection and C-route stopping rules. Preserve all results. Opened panels, including the 3,356-seed and 13,312-seed tests, remain excluded from training/replay and future fresh confirmation.
 
-Use the full plan for phase caps, promotion/stopping rules, panel separation, sample-size planning, and final acceptance. The old 3,356-seed panel is now opened diagnostic material and remains excluded from training/replay; it is not a new final test after tuning.
+## 1. W0: identities, diagnostics, and preflight
 
-## Proposed implementation scope
+Recover executed C-ref settings and checkpoint metadata from the project data store, not just the release JSON. Freeze S49 A0, A1-LR25 seed 42001 at 1M, and one C-legacy checkpoint selected from archived development only. Record hashes, source, Host/game/tokenizer/catalog, flags, rules, actor/learner configuration, and RNG streams. Reuse existing parity/resume evidence where unaffected rather than repeating all historical games.
 
-The following are tasks to implement, not new commands supplied by this documentation change:
+Fix both Boolean array indices in `py/spire/mode_diagnostics.py`: use integer mode indices for `loss_sums` accumulation and export. Verify distinct nonzero combat/macro contributions, complete scalar schemas, absent modes, skipped updates, and each tracked component's mode/global sum. Distinguish backward from applied loss and expose tracked/untracked terms. A logging-on/off deterministic fixed replay must preserve model/Adam/EMA updates. This affects exported mode loss sums, not the PPO gradients or recorded win counts. Mark affected historical fields unusable rather than inventing recovered values.
 
-- `py/scripts/verify_combat_macro_parity.py`
-- `py/scripts/verify_specialist_resume.py`
-- `py/scripts/audit_effective_samples.py`
-- `py/scripts/analyze_handoffs.py`
-- `py/scripts/analyze_paired_failures.py`
-- Mode-specific learner diagnostics and actual PPO exposure counters.
-- Composition checkpoint identities and fixed-checkpoint paired final analysis.
-- Only the experimental controls selected after diagnosis, with resume and publication semantics.
+Complete the ledger for unique generated/accepted rows, filtering/stale drops, unique/repeated backward and applied exposure, expert optimizer/EMA steps, actual LR, KL/ratio/clip fraction, gradient norms, and displacement. Pair-version lag and expert-clock lag are separate. Empty denominators are unobserved, not zero. Compare online runs by environment-decision budget and disclose unequal learned data or compute.
 
-Save new results under a new root such as `runs/phase2-winrate/<study-id>/`. Publish readable summaries, small manifests, and accessible artifact locations alongside hashes. Preserve the original `runs/formal-20261204/` evidence.
+**Deliverables:** resolved reference/config manifests, `diagnostics/historical-field-validity.json`, `diagnostics/mode-telemetry-schema.json`, `py/tests/test_mode_diagnostics.py`, short C throughput results, and numeric phase GPU/CPU/wall caps.
 
-## Exploration priorities and compatibility
+## 2. W1: isolated C optimizer controls
 
-The canonical plan covers conservative continuation/EMA, per-expert update controls, 6+2 partial sharing, public value-estimator alternatives, hard-case training, frozen-teacher regularization, staged adaptation, reward alignment, persistent resources, and public-information search followed by distillation.
+Implement explicit accepted-expert semantics for optimizer, EMA, counters, and diagnostics. Existing `grad is not None` checks are not a freeze stage machine. A blocked expert must have gradients cleared and optimizer/EMA skipped, including existing momentum and weight decay. `combat_expert_lr_mult=0` is not a supported freeze option. Frozen experts still act and supply their frozen value predictions for full-run bootstrap.
 
-- Recover the actual A1/C configuration before choosing LR or other numeric changes.
-- The ordinary model already supports hard-case collection, kickstart, and ExIt under their existing restrictions. C currently rejects kickstart, ExIt, and the privileged critic; these are not ready-made C switches.
-- Kickstart needs a matched online-acting, `confident_keep=1` control. The plan proposes policy-KL coefficients 0 versus 0.05, with `v_coef=0`. At teacher/student equality the KL gradient is zero; any later gradient-based calibration must follow a counted training-only warm-up and be frozen before scored experiments.
-- Partial sharing, public shared critics, fixed-decay EMA initialization, and staged unfreezing require implementation.
-- Diagnose permanent resource state before adding rewards. Keep observation migrations and reward changes separate from architecture controls.
-- First measure search's complete-run lift with a fixed checkpoint. Only then generate labels and test whether the distilled no-search policy also improves.
+Keep `G.IN_COMBAT` routing, complete-trajectory GAE, cross-mode bootstrap, global loss denominators, advantage normalization, independent storage, and atomic publication. Actual primitive gamma is 1.0 and shaping scale 0.25. Do not silently change reward, history features, EMA warm-up, or sampling during the first optimizer comparison.
 
-The initial stretch target is at least 90% policy-only Ironclad A10 wins, with uncertainty and same-panel references. Any statistically supported smaller improvement can be useful; the plan does not require a one-point gain for adoption. Report training, evaluation, and inference/search costs separately.
+Use recovered `eta_ref`, `clip_ref`, and KL thresholds:
+
+| First-wave recipe | Isolated change |
+|---|---|
+| C-ref | Corrected observational diagnostics only |
+| C-KL-LR | Per-expert soft KL LR scale; retain original global hard stop and clipping |
+| C-CLIP | Separate caps: `clip_ref/sqrt(2)` each for two active blocks, `clip_ref` for a sole active block |
+| C-LR25-both | Both expert LRs become `0.25 * eta_ref` |
+
+Per-expert KL uses valid policy rows and the reference behavior/temperature convention without changing loss weighting. Retained scale resets each PPO iteration. No policy rows means no new KL measurement. A later C-KL-STOP can halt all subsequent policy/value/auxiliary updates for one expert while its partner continues; preserve the declared triggering-step timing.
+
+For value-only updates, keep the existing expert LR scale (initially 1) and do not release a guard; no accepted gradients means no optimizer/EMA step. Count clipping blocks after rejected gradients are cleared. The first wave retains whole-minibatch non-finite rejection rather than adding partial acceptance.
+
+Verify single-mode/mixed batches, one/both blocked experts, non-finite handling, a blocked expert with nonzero Adam state, guard-disabled replay, and save/resume. New controls first target the supported eager public learner; teacher/critic/ExIt integration remains separate work.
+
+**Deliverables:** `docs/experiments/c-update-contract.md`, `py/tests/test_specialist_update_controls.py`, `diagnostics/c-update-controls.json`, four resolved configs, and checkpoint/publication regression evidence.
+
+## 3. W2-W3: bounded C-only training and development
+
+First-wave and replication runs initialize both independent experts from S49 EMA with the recovered optimizer/shaping/EMA-age contract. Later best-C continuation needs matched starting pair, optimizer/EMA state, and schedule decisions for candidate and control.
+
+| Stage | Matrix | New decisions |
+|---|---|---:|
+| C0/reserve | Targeted diagnostics/smoke/rescue, not an automatic extra sweep | At most 2M |
+| C1 | 4 C recipes x 2 seeds x 1M | 8M |
+| C2 | 1 C innovation + C-ref x 3 new seeds x 3M | 18M |
+| C3 | Surviving recipes, normally the same two, x 2 new seeds x 3M | At most 12M |
+| **Core / including reserve** | | **38M / 40M** |
+
+Proposed seeds: C1 51001/51002; C2 52001-52003; C3 52004/52005. Check manifest disjointness and register replacements before scoring. Record separate environment, actor, filtering, and PPO-shuffle RNG streams.
+
+Use disjoint opened screen/ranking panels of 256/1,024 seeds. C1 scores only 1M; C2/C3 screen 1M and 3M and send exactly one checkpoint per run to ranking (ties select 3M). A0/A1/C-legacy references run once per panel and are cached. The core schedule costs at most **21,248 games**, plus at most **256 C0 diagnostic games** across all policies/compositions. A rescue's scored games must use reassigned unstarted evaluation slots or a separately registered allocation; the training reserve does not authorize extra selection opportunities.
+
+C1 selects the highest-ranked valid C innovation with C-ref as control; small-screen significance is not required. C2 may retire a recipe for a mean decline of at least 3 pp against C-ref, all three seed differences negative, and a diagnostic paired interval wholly below zero. Uncertain, technically healthy candidates may replicate. After retirement, C-ref may alone complete its five seeds or the wave may stop. Completing C-ref alone adds 6M decisions, 1,024 screen games, and 2,048 ranking games. A replacement innovation cannot be combined with the retired recipe's seeds.
+
+C3 selects the C recipe by five-seed mean, worst seed, inference cost, and recipe ID; then one checkpoint by ranking wins, later milestone, and smaller training seed. Keep a separate research incumbent: compare the wave winner with existing C-base/C-legacy on the same panel/contract, retaining the old incumbent on ties or regressions. Later C-base replaces C-legacy's frozen-reference slot rather than silently adding an evaluation arm. An old incumbent cannot skip the final-cost qualification by retaining that label.
+
+C0/reserve initially permits 4 allocated GPU-hours and 32 allocated CPU-hours on declared comparable hardware. Benchmark C, then register numeric C1-C3 training/evaluation caps using the slowest eligible measured rate plus 25% contingency. Costs include failed jobs and retries. Exhausted caps or retired recipes require a recorded disposition/reallocation of unstarted work, not silent expansion or substitution of an A1 training arm.
+
+**Goals:** G1 targets +1 pp over matched C-ref, without a small-screen significance requirement. G2 justifies final spending when the five-seed development mean is at least +0.5 pp versus same-panel A0, at least 3/5 policies exceed A0, and the chosen checkpoint at least matches A0 and A1-fixed. If unmet, continue the next bounded C hypothesis and retain A0 deployment. Use the canonical plan for exact promotion and reporting rules.
+
+## 4. W4: ordered C exploration
+
+These are future implementation/experiment tasks, not currently available C switches. Run each against its own C-base control using unspent allocations or a newly registered bounded phase.
+
+1. **Frozen A0 teacher:** align routed student public action rows/masks with one frozen teacher. Start policy coefficient 0 versus 0.05, value coefficient 0, no smoothing, fixed schedule. Existing kickstart needs online acting and `confident_keep=1`; both controls must match. C and current mode diagnostics reject teacher integration; extend both, preserve telemetry and teacher immutability, and verify blocked experts receive no teacher update before relaxing checks.
+2. **Staged adaptation:** first 10% of the decision budget trains each expert's final two blocks, normalization and full heads, then unfreezes all. Earlier blocks remain separate copies. Freeze their online and EMA tensors/buffers; preserve trained Adam state, register every parameter group, and save stage/clocks. Different EMA initialization/decay is a separate factor.
+3. **Value learning:** diagnose fixed-policy complete continuations and same public states. Cross-mode GAE already exists. If supported, add a standalone public critic for two independent actors, with a pinned online/EMA collection source, coherent bundle versions, and separate optimizer/acceptance/compute. No critic gradient flows through actors. Retain actor-local value/auxiliary losses initially and report their calibration separately. The existing privileged critic is not this implementation.
+4. **Resource auxiliaries:** validate Feed/max-HP or post-combat potion labels; try one normalized target, coefficient 0 versus 0.01. Mask unavailable deck, temporary effects, ambiguous growth, WIN-terminal HP=0 sentinels, and incomplete post-combat states at caps/truncation. Preserve reward initially. Later potential shaping needs a fixed cross-mode potential, correct discount/terminal handling, and compatible value units/support.
+5. **C search and distillation:** adapt simulated-state inference to `RoutedSpireNet.forward_samples()`, coherent pair snapshots and legal public inputs. Ordinary `net(batch)` calls are not C-compatible merely because loading works. Show fixed-C search lift first, then combat-only supervised labels, then route-aware joint PPO/ExIt with expanded mode diagnostics for all exposures and accepted updates. Evaluate the distilled C without search separately.
+
+Coverage and macro-exposure experiments follow diagnosis. Partial sharing is an explicitly different side comparison, not an automatic replacement for independent C. Each negative recipe updates the queue rather than ending the route.
+
+## 5. W5: confirmation and adoption
+
+Freeze one C policy, A0, and A1-fixed before accessing new outcomes. Use a new sealed panel disjoint from all previous training/evaluation/diagnostic seeds. Plan N from paired discordance and joint power for C one percentage point above the stronger frozen reference, preserving joint reference outcomes. Freeze the simulation method/RNG, use 20,000 simulations per candidate N on a 256-seed grid, and require the simulated power's 95% Monte Carlo lower bound to reach 80%. The ceiling is **N=16,384**, or **49,152 games**. If insufficient, resize before opening outcomes or defer; never append after inspecting results.
+
+Jointly bootstrap paired game rows 100,000 times with preregistered RNG/quantiles. Adoption requires both 97.5% one-sided lower bounds, C minus A0 and C minus A1-fixed, above zero. Preserve completed failures/caps and retry only missing infrastructure outcomes. Publish selection/protocol hashes, runtime receipts, raw paired rows, discordance, uncertainty, and resources.
+
+This confirms an exact deployable checkpoint. Five training replicas support development selection/robustness; a method-average claim against A1 needs separate matched training and fresh evaluation. Any supported positive gain can qualify; +1 pp is a planning effect, and 90% policy-only Ironclad A10 is the stretch goal.
+
+## Artifacts and progress
+
+Use `runs/c-specialist/<study-id>/` and preserve previous roots. Publish readable summaries and accessible small manifests beside hashes; identify nonpublic data-store artifacts accurately. Report best C research identity, A0 deployment identity, completed/queued work, all seed outcomes, per-expert exposure/staleness, compute spent/remaining, and the next hypothesis.
+
+Separate implementation, validation, training, and proposal status. This commit updates plans only. The next executable task is mode-telemetry repair and C update-contract preflight, followed by the four-arm C screen.
