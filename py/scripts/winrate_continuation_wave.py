@@ -22,7 +22,7 @@ SUITES = {"C": ARMS[:2], "A1": ARMS[2:]}
 REFERENCE_ROLES = {"C": "C-fixed", "A1": "A1-fixed"}
 
 
-def observed_train_seconds(metrics: Path, milestones_to_parent: int) -> float:
+def observed_train_seconds(metrics: Path) -> tuple[float, int]:
     stops = []
     for line in metrics.read_text().splitlines():
         row = json.loads(line)
@@ -30,7 +30,10 @@ def observed_train_seconds(metrics: Path, milestones_to_parent: int) -> float:
             if row.get("reason") != "max_env_decisions":
                 raise ValueError(f"Training timing includes an unmatched stop in {metrics}")
             stops.append(row["elapsed"])
-    return stops[milestones_to_parent - 1]
+    milestones = metrics.parents[2] / "milestones.tsv"
+    budgets = [int(line.split("\t")[1]) for line in milestones.read_text().splitlines()]
+    parent_index = budgets.index(MILESTONES[-1])
+    return stops[parent_index], parent_index + 1
 
 
 def seed_check(project: Path, output: Path) -> dict:
@@ -55,7 +58,7 @@ def seed_check(project: Path, output: Path) -> dict:
     return {"assignments": list(SEEDS), "prior_sources": checked}
 
 
-def parent_info(policy: dict, config: Path, runtime: Path, metrics: Path, milestones: int) -> tuple[dict, dict]:
+def parent_info(policy: dict, config: Path, runtime: Path, metrics: Path) -> tuple[dict, dict]:
     path = Path(policy["path"])
     if digest(path) != policy["sha256"]:
         raise ValueError(f"Frozen parent changed at {path}")
@@ -83,7 +86,7 @@ def parent_info(policy: dict, config: Path, runtime: Path, metrics: Path, milest
     if not all({item["name"] for item in manifest["parameters"]} <= state.keys()
                for state in (saved["model"], saved["ema"])):
         raise ValueError("Parent weights differ from the registered parameter names")
-    launch_seconds = observed_train_seconds(metrics, milestones)
+    launch_seconds, milestones = observed_train_seconds(metrics)
     stop_overhead = 90 * (len(MILESTONES) - milestones)
     return policy | {
         "training_config": reference(config), "actual_training_config": reference(runtime),
@@ -119,10 +122,10 @@ def register(root: Path, project: Path, old: Path, validation: Path, trainer: Pa
     c_root, a_root = old / "c3", previous / "p3"
     c_parent, c_tensors = parent_info(ref_c, c_root / f"configs/{c_id}.resolved.json",
                                       c_root / f"train/{c_id}/config.json",
-                                      c_root / f"train/{c_id}/metrics.jsonl", 1)
+                                      c_root / f"train/{c_id}/metrics.jsonl")
     a_parent, a_tensors = parent_info(ref_a1, a_root / f"configs/{a_id}.resolved.json",
                                       a_root / f"train/{a_id}/config.json",
-                                      a_root / f"train/{a_id}/metrics.jsonl", 3)
+                                      a_root / f"train/{a_id}/metrics.jsonl")
     parents = {"C": c_parent, "A1": a_parent}
     archived = read(c_root / "protocol.json")
     panels = {name: archived[f"{name}_panel"] for name in ("screening", "ranking")}
