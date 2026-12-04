@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime
 import json
 from pathlib import Path
+from statistics import mean
 
 import torch
 
@@ -78,6 +79,23 @@ def job_starts(records: list[dict]) -> dict:
         if start not in ("Unknown", "None", "") and end not in ("Unknown", "None", ""):
             starts[job] = (datetime.fromisoformat(start).timestamp(), datetime.fromisoformat(end).timestamp())
     return starts
+
+
+def actual_cpu_seconds(records: list[dict]) -> dict[str, float]:
+    """Allocation rows carry cumulative process CPU time; omit their nested job steps."""
+    jobs = {record["job"] for record in records}
+    data = command("sacct", "-n", "-P", "-j", ",".join(sorted(jobs)), "-o", "JobID,TotalCPU")
+    totals = {}
+    for line in data.splitlines():
+        job, value = line.split("|")[:2]
+        if job not in jobs or not value:
+            continue
+        days, clock = value.split("-", 1) if "-" in value else ("0", value)
+        seconds = 0.0
+        for field in clock.split(":"):
+            seconds = 60 * seconds + float(field)
+        totals[job] = int(days) * 86400 + seconds
+    return totals
 
 
 def audit_run(root: Path, plan: dict, run: dict, job_records: list[dict], resources: dict,
@@ -170,8 +188,14 @@ def audit_run(root: Path, plan: dict, run: dict, job_records: list[dict], resour
             )},
         }
         previous_updates, previous_clock = updates, clock
+    gpu = [item for row in rows if row["kind"] == "gpu" for item in row["gpus"]]
+    sampled = {"samples": len(gpu)}
+    if gpu:
+        sampled.update(mean_utilization_percent=mean(item["util"] for item in gpu),
+                       peak_memory_mib=max(item["mem_used_mb"] for item in gpu))
     return {"registered": run, "slurm": [row | resources[row["job"]] for row in job_records],
-            "metrics": reference(metrics), "stops": summaries, "zero_decision_start_recovery": recovery}
+            "metrics": reference(metrics), "stops": summaries, "zero_decision_start_recovery": recovery,
+            "gpu_samples": sampled}
 
 
 def run(root: Path) -> dict:
@@ -184,6 +208,7 @@ def run(root: Path) -> dict:
         raise ValueError("Wait for complete Slurm accounting before finalizing the resource audit")
     train_jobs = [row for row in ledger if row["stage"] == "train"]
     starts = job_starts(train_jobs)
+    cpu = actual_cpu_seconds(ledger)
     amendment = root / "roster-recovery/manifest.json"
     recoveries = read(amendment)["branches"] if amendment.exists() else {}
     audits = {}
@@ -204,6 +229,9 @@ def run(root: Path) -> dict:
         group["jobs"] += 1
         group["gpu_seconds"] += actual["gpus"] * actual["elapsed_seconds"]
         group["allocated_cpu_seconds"] += actual["allocated_cpus"] * actual["elapsed_seconds"]
+        if item["job"] in cpu:
+            group["actual_cpu_seconds"] += cpu[item["job"]]
+            group["allocations_with_cpu_measurement"] += 1
     notice = {"protocol": reference(root / "protocol.json"), "ledger": reference(ledger_path), "totals": totals,
               "by_route_and_stage": stages, "runs": audits}
     freeze(root / "training-audit.json", notice)
