@@ -45,7 +45,7 @@ case "$kind" in
                 "$python" -B -m scripts.winrate_continuation_wave freeze-stop "$root" "$which" "$label"
                 continue
             fi
-            target=$(jq -er --arg label "$label" '.milestones[$label]' "$root/protocol.json")
+            target=$(jq -er --arg milestone "$label" '.milestones[$milestone]' "$root/protocol.json")
             reached=0
             if [[ -s "$run/train_state.json" ]]; then
                 reached=$(jq -er .decisions "$run/train_state.json")
