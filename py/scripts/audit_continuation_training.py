@@ -1,0 +1,147 @@
+"""Reconcile exact continuation stops, optimizer exposure, and allocated resource costs."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime
+import json
+from pathlib import Path
+
+from scripts.winrate_continuation_slurm import accounting
+from scripts.winrate_continuation_wave import LABELS, freeze_stop
+from scripts.winrate_fixed_pair import command, freeze, reference
+from scripts.winrate_fixed_pair_slurm import TERMINAL
+from scripts.winrate_shards import read
+
+MODES = ("combat", "macro")
+
+
+def job_starts(records: list[dict]) -> dict:
+    starts = {}
+    data = command("sacct", "-X", "-n", "-P", "-j", ",".join(record["job"] for record in records),
+                   "-o", "JobID,Start,End")
+    for line in data.splitlines():
+        job, start, end = line.split("|")[:3]
+        if start not in ("Unknown", "None", "") and end not in ("Unknown", "None", ""):
+            starts[job] = (datetime.fromisoformat(start).timestamp(), datetime.fromisoformat(end).timestamp())
+    return starts
+
+
+def audit_run(root: Path, plan: dict, run: dict, job_record: dict, allocated: dict, start_end: tuple) -> dict:
+    name = run["name"]
+    directory = root / "train" / name
+    metrics = directory / "metrics.jsonl"
+    with metrics.open() as stream:
+        rows = [json.loads(line) for line in stream]
+    learner = [row for row in rows if row["kind"] == "learner"]
+    stops = [row for row in rows if row.get("what") == "stop"]
+    starts = [row for row in rows if row.get("what") == "start"]
+    if len(starts) != len(stops) or any(row["reason"] != "max_env_decisions" for row in stops):
+        raise ValueError(f"{name}: incomplete exact-budget process lifetime evidence")
+    summaries = {}
+    initial = run["initial_updates"]
+    previous_updates = initial
+    refs = read(Path(plan["references"]["path"]))
+    parent_clock = refs["parents"][run["suite"]]["counters"]["ema_steps"]
+    previous_clock = parent_clock
+    totals = Counter()
+    for label, stop in zip(LABELS, stops, strict=True):
+        receipt = freeze_stop(root, name, label, create=False)
+        state = read(Path(receipt["train_state"]["path"]))
+        updates = receipt["counters"]["updates"]
+        clock = receipt["counters"]["ema_steps"]
+        phase = [row for row in learner if previous_updates < row["updates"] <= updates]
+        if (clock <= previous_clock or not phase
+                or [row["updates"] for row in phase] != list(range(previous_updates + 1, updates + 1))):
+            raise ValueError(f"{name}: clocks or applied update evidence were lost at {label}")
+        stage = receipt["continuation"]["stage_this_start"]
+        nonzero = Counter()
+        for row in phase:
+            if row.get("illegal_chosen", 0) or row.get("nonfinite_skipped", 0):
+                raise ValueError(f"{name}: illegal action or nonfinite optimizer update")
+            optimization = row["optimization_modes"]
+            if run["suite"] == "A1":
+                if set(optimization["partitions"]) != {"shared"} or "experts" in row:
+                    raise ValueError(f"{name}: A1 lost its native single-model diagnostic contract")
+            else:
+                for expert in MODES:
+                    prefix = optimization["parameter_stage"][f"{expert}_prefix"]
+                    suffix = optimization["parameter_stage"][f"{expert}_suffix"]
+                    active = prefix["trainable_parameters"] > 0
+                    if active != (stage == "all") or (not active and prefix["parameter_displacement_l2"] != 0):
+                        raise ValueError(f"{name}: {expert} violated its registered prefix stage")
+                    nonzero[f"{expert}_prefix"] += prefix["parameter_displacement_l2"] > 0
+                    nonzero[f"{expert}_suffix"] += suffix["parameter_displacement_l2"] > 0
+            for mode in MODES:
+                exposure = optimization["modes"][mode]
+                totals[f"{mode}_unique_applied_value"] += exposure["unique_applied"]["value"]
+                totals[f"{mode}_applied_value_exposures"] += exposure["applied_exposures"]["value"]
+                totals[f"{mode}_unique_applied_policy"] += exposure["unique_applied"]["policy"]
+                totals[f"{mode}_applied_policy_exposures"] += exposure["applied_exposures"]["policy"]
+            totals["learner_input_rows"] += row["samples"]
+            totals["confidence_filtered"] += row.get("conf_dropped", 0)
+        if run["suite"] == "C" and any(not nonzero[f"{mode}_suffix"] or (
+            stage == "all" and not nonzero[f"{mode}_prefix"]
+        ) for mode in MODES):
+            raise ValueError(f"{name}: neither side of the stage contract may silently omit learning")
+        terminal_checkpoints = [row for row in rows if row["kind"] == "checkpoint"
+                                and row["reason"] == "final" and row["updates"] == updates]
+        if len(terminal_checkpoints) != 1:
+            raise ValueError(f"{name}: cannot determine final queue exposure at {label}")
+        ring = terminal_checkpoints[0]["ring_modes"]
+        totals["stale_dropped"] += sum(ring["stale_dropped"].values())
+        totals["capacity_dropped"] += sum(ring["capacity_dropped"].values())
+        allocated_seconds = allocated["elapsed_seconds"] if label == LABELS[-1] else max(
+            0, min(allocated["elapsed_seconds"], stop["t"] - start_end[0]),
+        )
+        summaries[label] = {
+            "decision_stop": state["decisions"], "learner_updates": updates - initial, "ema_steps": clock,
+            "phase": stage, "run_start": state["starts"], "learner_stage_displacements": dict(nonzero),
+            "gpu_hours": allocated_seconds * allocated["gpus"] / 3600,
+            "samples_and_exposures": dict(totals),
+            "checkpoint": receipt["checkpoint"],
+            "outcome_counters": {key: state[key] for key in (
+                "aborted", "shutdown", "error", "lost", "overflow", "decision_cap", "turn_cap", "pile_cap",
+            )},
+        }
+        previous_updates, previous_clock = updates, clock
+    return {"registered": run, "slurm": job_record | allocated, "metrics": reference(metrics), "stops": summaries}
+
+
+def run(root: Path) -> dict:
+    protocol = read(root / "protocol.json")
+    ledger_path = root / "job-submissions.jsonl"
+    with ledger_path.open() as stream:
+        ledger = [json.loads(line) for line in stream]
+    totals, resources = accounting(ledger, protocol["compute"]["cpus_per_gpu"])
+    if any(resources.get(row["job"], {}).get("state") not in TERMINAL for row in ledger):
+        raise ValueError("Wait for complete Slurm accounting before finalizing the resource audit")
+    train_jobs = [row for row in ledger if row["stage"] == "train"]
+    starts = job_starts(train_jobs)
+    latest = {row["item"]: row for row in train_jobs}
+    audits = {}
+    for record in protocol["runs"]:
+        job_row = latest[record["name"]]
+        job = job_row["job"]
+        audits[record["name"]] = audit_run(root, protocol, record, job_row, resources[job], starts[job])
+    if sum(row["stops"]["d1m"]["decision_stop"] for row in audits.values()) != protocol["training_decisions"]:
+        raise ValueError("Generated environment decisions exceed or fall short of the fixed matrix")
+    stages = {}
+    for item in ledger:
+        actual = resources[item["job"]]
+        suite = item.get("suite", item["item"] if item["stage"].startswith("replay") else "")
+        group = stages.setdefault(suite, {}).setdefault(item["stage"], Counter())
+        group["jobs"] += 1
+        group["gpu_seconds"] += actual["gpus"] * actual["elapsed_seconds"]
+        group["allocated_cpu_seconds"] += actual["allocated_cpus"] * actual["elapsed_seconds"]
+    notice = {"protocol": reference(root / "protocol.json"), "ledger": reference(ledger_path), "totals": totals,
+              "by_route_and_stage": stages, "runs": audits}
+    freeze(root / "training-audit.json", notice)
+    return notice
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("continuation_root", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(run(args.continuation_root)["totals"]))
