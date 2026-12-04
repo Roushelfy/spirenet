@@ -7,13 +7,65 @@ from datetime import datetime
 import json
 from pathlib import Path
 
+import torch
+
+from scripts.verify_continuation_replay import optimizer_parameter_ids
+from scripts.verify_specialist_resume import require_equal
 from scripts.winrate_continuation_slurm import accounting
 from scripts.winrate_continuation_wave import LABELS, freeze_stop
 from scripts.winrate_fixed_pair import command, freeze, reference
 from scripts.winrate_fixed_pair_slurm import TERMINAL
 from scripts.winrate_shards import read
+from spire.learner import Learner
+from spire.tokenize import Tokenizer
+from spire.train import build_net, load_config, load_vocab
 
 MODES = ("combat", "macro")
+
+
+def audit_boundary(root: Path) -> dict:
+    protocol = read(root / "protocol.json")
+    refs = read(Path(protocol["references"]["path"]))
+    c = refs["parents"]["C"]
+    parent = torch.load(c["path"], map_location="cpu", weights_only=True)
+    cfg = load_config(c["training_config"]["path"])
+    vocab, catalog = load_vocab(cfg)
+    tokenizer = Tokenizer(vocab, cfg.tokenizer)
+    learner = Learner(build_net(cfg, tokenizer, catalog), tokenizer, cfg.ppo, device="cpu")
+    ids = optimizer_parameter_ids(learner, parent["optimizer"])
+    del learner
+    manifest = read(Path(c["parameter_manifest"]["path"]))
+    prefixes = [item for item in manifest["parameters"] if item["stage"] == "prefix"]
+    result = {}
+    for run in protocol["runs"]:
+        stop = freeze_stop(root, run["name"], "d100k", create=False)
+        if not stop["continuation"]["boundary_transition"] or stop["continuation"]["run_start"] != 1:
+            raise ValueError(f"{run['name']}: first exact-aligned boundary is absent")
+        row = {"checkpoint": stop["checkpoint"], "native_ema_clocks": stop["counters"],
+               "stage": stop["continuation"]["stage_this_start"]}
+        if run["suite"] == "C":
+            saved = torch.load(stop["checkpoint"]["path"], map_location="cpu", weights_only=True)
+            changed = Counter()
+            exact = Counter()
+            for item in prefixes:
+                name, owner = item["name"], item["owner"]
+                if row["stage"] == "suffix_only":
+                    index = ids[name]
+                    for key in ("model", "ema"):
+                        exact[f"{owner}_{key}"] += require_equal(parent[key][name], saved[key][name], name)
+                    exact[f"{owner}_adam"] += require_equal(parent["optimizer"]["state"].get(index),
+                                                           saved["optimizer"]["state"].get(index), name)
+                else:
+                    changed[owner] += not torch.equal(parent["model"][name], saved["model"][name])
+            row["exact_frozen_tensors"] = dict(exact)
+            row["changed_trainable_prefix_tensors"] = dict(changed)
+            if row["stage"] == "all" and any(changed[mode] == 0 for mode in MODES):
+                raise ValueError(f"{run['name']}: full continuation omitted an expert's prefix")
+        result[run["name"]] = row
+    evidence = {"protocol": reference(root / "protocol.json"), "c_parent": reference(Path(c["path"])),
+                "exact_100k_stops": result}
+    freeze(root / "stage-boundary-audit.json", evidence)
+    return evidence
 
 
 def job_starts(records: list[dict]) -> dict:
@@ -143,5 +195,10 @@ def run(root: Path) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("continuation_root", type=Path)
+    parser.add_argument("--boundary-only", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run(args.continuation_root)["totals"]))
+    if args.boundary_only:
+        torch.set_num_threads(2)
+        print(len(audit_boundary(args.continuation_root)["exact_100k_stops"]))
+    else:
+        print(json.dumps(run(args.continuation_root)["totals"]))
