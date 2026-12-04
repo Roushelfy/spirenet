@@ -12,6 +12,8 @@ import shutil
 import subprocess
 
 import numpy as np
+from spire.actor import canonical_seed
+from spire.evalpanel import make_panel
 
 from scripts.winrate_confirmation import paired_confirmation, plan_power, wilson_bound
 from scripts.winrate_development import checkpoint_key, score_grid
@@ -39,9 +41,9 @@ def paired_development(p3: Path, p4: Path, selected: list[dict]) -> tuple[dict, 
 
 
 def check_exclusion(study: Path, seeds: list[str], phases: list[Path]) -> dict:
-    reserve = set(seeds)
-    if len(reserve) != len(seeds):
-        raise ValueError("confirmation pool includes duplicated seeds")
+    reserve = {canonical_seed(seed) for seed in seeds}
+    if len(reserve) != len(seeds) or reserve != set(seeds):
+        raise ValueError("confirmation pool must contain distinct canonical seeds")
     p2 = read(study/"p2/protocol.json")
     registry = read(study/"panel-registration.json")["panels"]
     pool = Path(registry["confirmation-reserve"]["path"])
@@ -50,7 +52,7 @@ def check_exclusion(study: Path, seeds: list[str], phases: list[Path]) -> dict:
     for path in sorted(Path(name) for name in p2["training"]["exclusion_paths"]):
         if path == pool:
             continue
-        used = set(read(path)["seeds"])
+        used = {canonical_seed(seed) for seed in read(path)["seeds"]}
         if reserve & used:
             raise ValueError(f"confirmation seed overlaps the public or diagnostic panel {path}")
         checks.append({"path":str(path),"sha256":digest(path),"intersections":0})
@@ -69,7 +71,7 @@ def check_exclusion(study: Path, seeds: list[str], phases: list[Path]) -> dict:
                     sha.update(raw)
                     seed = json.loads(raw).get("seed")
                     checked += bool(seed)
-                    if seed in reserve:
+                    if seed and canonical_seed(seed) in reserve:
                         raise ValueError(f"confirmation seed appears in training/replay log {path}")
             train_checks.append({"path":str(path),"sha256":sha.hexdigest(),"episodes_with_seed":checked,
                                  "intersections":0})
@@ -79,6 +81,33 @@ def check_exclusion(study: Path, seeds: list[str], phases: list[Path]) -> dict:
             if digest(cfg) != path["sha256"] or str(pool) not in read(cfg)["exclude_seed_panels"]:
                 raise ValueError(f"{cfg} did not exclude the frozen confirmation pool")
     return {"pool_sha256":digest(pool),"panels":checks,"training_logs":train_checks}
+
+
+def confirmation_seeds(reserve: dict, sample_n: int, excluded: dict) -> list[str]:
+    """Retain the original prefix and append fresh seeds outside all audited sources."""
+    seeds = reserve["seeds"]
+    if sample_n <= len(seeds):
+        return seeds[:sample_n]
+    blocked = set(seeds)
+    for panel in excluded["panels"]:
+        path = Path(panel["path"])
+        if digest(path) != panel["sha256"]:
+            raise ValueError(f"{path} changed during confirmation seed generation")
+        blocked.update(canonical_seed(seed) for seed in read(path)["seeds"])
+    for training_log in excluded["training_logs"]:
+        path = Path(training_log["path"])
+        sha = hashlib.sha256()
+        with path.open("rb") as stream:
+            for raw in stream:
+                sha.update(raw)
+                seed = json.loads(raw).get("seed")
+                if seed:
+                    blocked.add(canonical_seed(seed))
+        if sha.hexdigest() != training_log["sha256"]:
+            raise ValueError(f"{path} changed during confirmation seed generation")
+    additional = make_panel("confirmation-reserve-extension", sample_n-len(seeds),
+                            reserve["lineups"], reserve["ascensions"], exclude=blocked)
+    return seeds + list(additional.seeds)
 
 
 def build_plan(study: Path) -> tuple[dict,dict,dict]:
@@ -98,10 +127,12 @@ def build_plan(study: Path) -> tuple[dict,dict,dict]:
         "challenger","R-star","A0"]
     models=[model_for[role] for role in labels]
     rank_panel, observations, records=paired_development(p3,p4,models)
-    power=plan_power(observations,rng_seed=POWER_RNG,pool_size=len(reserve["seeds"]))
-    if power["fixed_n"] is None:
-        raise ValueError("the original reserve cannot meet the registered joint power rule at the planning effect")
+    power=plan_power(observations,rng_seed=POWER_RNG,pool_size=None)
     sample_n=power["fixed_n"]
+    seeds=confirmation_seeds(reserve,sample_n,excluded)
+    if sample_n > len(reserve["seeds"]):
+        excluded=check_exclusion(study,seeds,[study/"p2",p3,p4])
+    extension_size=max(0,sample_n-len(reserve["seeds"]))
     wall=read(p4/"protocol.json")["compute"]["eval_wall_minutes"]
     measured={}
     minutes={}
@@ -124,6 +155,8 @@ def build_plan(study: Path) -> tuple[dict,dict,dict]:
         "selected_checkpoint_selection_sha256":digest(selection_path),
         "ranking_panel":rank_panel,"ranking_evidence":{role:row["result_receipts"] for role,row in zip(labels,records,strict=True)},
         "panel_reserve":registry["confirmation-reserve"],"fixed_n":sample_n,"panel_slice":[0,sample_n],
+        "reserve_extension":{"additional_seeds":extension_size,
+                             "method":"OS CSPRNG with rejection against the reserve and audited sources"},
         "models":model_for,"evaluation_order":labels,
         "statistical_rule":{"bootstrap_replicates":100000,"bootstrap_seed":BOOTSTRAP_RNG,
                             "percentile_method":"inverted_cdf","lower_confidence_each":0.975,
@@ -139,14 +172,17 @@ def build_plan(study: Path) -> tuple[dict,dict,dict]:
                    "ranking_shard_wall_seconds":measured,
                    "threshold_rationale":"The larger of the P2-based cap and the slowest observed selected-policy ranking shard plus 10 percent and 50 seconds."},
     }
-    return plan, {**reserve,"name":"sealed-confirmation","seeds":reserve["seeds"][:sample_n]}, excluded
+    return plan, {**reserve,"name":"sealed-confirmation","seeds":seeds}, excluded
 
 
 def register(study: Path) -> None:
-    plan, panel, excluded = build_plan(study)
     root = study/"p5"
     if root.exists():
         raise FileExistsError(root)
+    plan, panel, excluded = build_plan(study)
+    checkpoints = {Path(row["checkpoint"]): row["sha256"] for row in plan["models"].values()}
+    if any(digest(path) != sha for path, sha in checkpoints.items()):
+        raise ValueError("a selected checkpoint changed since ranking")
     for folder in ("logs","source","panels"):
         (root/folder).mkdir(parents=True,exist_ok=False)
     panel_path=root/"panels/confirmation.json"
@@ -158,8 +194,13 @@ def register(study: Path) -> None:
     repo=Path.cwd()
     p4=study/"p4"
     files=[Path(line.split("  ",1)[1]) for line in (p4/"inputs.SHA256SUMS").read_text().splitlines()]
+    # Each worker verifies its own checkpoint. Check the complete selected set at launch and
+    # final scoring so parallel workers do not all reread every large checkpoint.
+    files=[path for path in files if path not in checkpoints]
     files.extend([p4/"selection.json",panel_path,root/"protocol.json",root/"panel-exclusions.json"])
-    files += [Path(row["checkpoint"]) for row in plan["models"].values()]
+    checkpoint_manifest=root/"checkpoint-inputs.SHA256SUMS"
+    checkpoint_manifest.write_text("".join(f"{sha}  {path}\n" for path,sha in sorted(checkpoints.items())))
+    files.append(checkpoint_manifest)
     files.extend([study/"slurm/controlled-shards.sbatch",study/"slurm/final-decision.sbatch",
                   study/"source/launch-confirmation.py",study/"source/report-confirmation.py"])
     for stage_file in ("eval_combat_macro.py","winrate_shards.py","winrate_confirmation.py","winrate_final.py"):
@@ -188,6 +229,7 @@ def register(study: Path) -> None:
 def final_metrics(root: Path) -> dict:
     plan, jobs = read(root/"protocol.json"), read(root/"final-jobs.json")
     source_files(root/"inputs.SHA256SUMS")
+    source_files(root/"checkpoint-inputs.SHA256SUMS")
     source_files(root/"final-jobs.SHA256SUMS")
     if jobs["protocol_sha256"] != digest(root/"protocol.json") or jobs["panel"] != plan["panel"]:
         raise ValueError("confirmation jobs differ from the preregistration")

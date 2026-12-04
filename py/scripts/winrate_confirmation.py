@@ -1,7 +1,7 @@
 """Statistics for the frozen Ironclad A10 fixed-policy confirmation."""
 from __future__ import annotations
 
-from itertools import product
+from itertools import count, product
 from math import ceil, sqrt
 
 import numpy as np
@@ -104,11 +104,12 @@ def bootstrap_nonpositive(n: int, positive: np.ndarray, negative: np.ndarray) ->
     return probabilities[inverse]
 
 
-def plan_power(wins: np.ndarray, *, rng_seed: int, pool_size: int, gain: float = 0.01,
+def plan_power(wins: np.ndarray, *, rng_seed: int, pool_size: int | None, gain: float = 0.01,
                studies: int = POWER_STUDIES, minimum: int = 4000, block: int = 256,
                desired_power: float = 0.8) -> dict:
     """Exercise the two joint percentile decisions under a frozen development-based alternative."""
-    if studies < 100 or minimum < 1 or block < 1 or pool_size < block or not 0 < desired_power < 1:
+    if (studies < 100 or minimum < 1 or block < 1 or (pool_size is not None and pool_size < block)
+            or not 0 < desired_power < 1):
         raise ValueError("invalid simulation count, block size, pool size or target power")
     patterns, counts = joint_patterns(wins)
     probability = alternative(patterns, counts, gain)
@@ -119,7 +120,8 @@ def plan_power(wins: np.ndarray, *, rng_seed: int, pool_size: int, gain: float =
     proposed = block * ceil(max(minimum, *approximated) / block)
     examined = []
     selected = None
-    for n in range(proposed, pool_size+1, block):
+    sizes = count(proposed, block) if pool_size is None else range(proposed, pool_size+1, block)
+    for n in sizes:
         rng = np.random.default_rng(np.random.SeedSequence([rng_seed,n]))
         bootstrap_source = rng.multinomial(n, probability, size=studies)
         all_pass = np.ones(studies, dtype=np.bool_)
