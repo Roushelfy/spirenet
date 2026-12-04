@@ -234,23 +234,25 @@ def final_metrics(root: Path) -> dict:
     if jobs["protocol_sha256"] != digest(root/"protocol.json") or jobs["panel"] != plan["panel"]:
         raise ValueError("confirmation jobs differ from the preregistration")
     panel = load_panel(plan["panel"])
+    source_manifest_sha = digest(root/"inputs.SHA256SUMS")
     roles = plan["evaluation_order"]
     groups={role:{} for role in roles}
     all_attempts=Counter()
+    attempts_by_role={role:Counter() for role in roles}
     for task in jobs["tasks"]:
         role=task["role"]
         if task["checkpoint"]!=plan["models"][role]:
             raise ValueError("shard changed its frozen policy")
-        verified=verify_completed(task,panel,plan["panel"]["sha256"],digest(root/"inputs.SHA256SUMS"))
+        verified=verify_completed(task,panel,plan["panel"]["sha256"],source_manifest_sha)
         for row in verified["episodes"]:
             seed=row["seed"]
             if seed in groups[role]:
                 raise ValueError("duplicate sealed-panel outcome")
             groups[role][seed]=row
         for attempt in verified["attempts"]:
-            all_attempts["attempts"]+=1
-            all_attempts["evaluated_decisions_observed"]+=attempt["observed_decisions"]
-            all_attempts["attempts_with_partial_decision_count"]+=not attempt["decision_count_complete"]
+            attempts_by_role[role]["attempts"]+=1
+            attempts_by_role[role]["evaluated_decisions_observed"]+=attempt["observed_decisions"]
+            attempts_by_role[role]["attempts_with_partial_decision_count"]+=not attempt["decision_count_complete"]
     seeds=panel["seeds"]
     if any(rows.keys()!=set(seeds) for rows in groups.values()):
         raise ValueError("the final paired panel is incomplete")
@@ -260,6 +262,7 @@ def final_metrics(root: Path) -> dict:
         out["reference"]=role
     per_role={}
     for role,rows in groups.items():
+        all_attempts.update(attempts_by_role[role])
         outcomes=Counter(row["result"] for row in rows.values())
         failures=Counter((row.get("act",0),row.get("room",""),"+".join(row.get("enemies",[])),row["result"])
                          for row in rows.values() if row["result"]!="win")
@@ -267,11 +270,15 @@ def final_metrics(root: Path) -> dict:
         per_role[role]={"win_rate":wins/len(seeds),"outcomes":dict(outcomes),
                         "absolute_wilson95":[wilson_bound(wins,len(seeds),z) for z in (-1.95996398454,1.95996398454)],
                         "absolute_wilson95_one_sided_lower":wilson_bound(wins,len(seeds),-1.64485362695),
+                        "attempts":dict(attempts_by_role[role]),
+                        "decisions_in_finalized_games":sum(row["decisions"] for row in rows.values()),
                         "failure_strata":[{"act":k[0],"room":k[1],"encounter":k[2],"result":k[3],"games":n}
                                           for k,n in sorted(failures.items())],
                         "games_at_least_5000_decisions":sum(row["decisions"]>=5000 for row in rows.values())}
     result={"fixed_n":plan["fixed_n"],"statistical_rule":plan["statistical_rule"],"models":plan["models"],
             "game_version":plan["game_version"],"lineup":plan["lineup"],"ascension":plan["ascension"],
+            "protocol_sha256":digest(root/"protocol.json"),"panel_sha256":plan["panel"]["sha256"],
+            "shards_sha256":digest(root/"final-jobs.json"),"source_manifest_sha256":source_manifest_sha,
             "per_role":per_role,"paired_tests":stats,"attempts":dict(all_attempts),
             "decision":"adopt" if stats["passes_all"] else "retain_A0",
             "challenger_point_estimate_at_least_90pct":per_role["challenger"]["win_rate"]>=0.90,
