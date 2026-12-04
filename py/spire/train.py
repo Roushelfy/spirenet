@@ -62,6 +62,7 @@ from .actor import (
     validate_distribution,
 )
 from .advice import Advisor, parse_advice
+from .continuation import MILESTONES, Branch
 from .practice_config import ConstructedConfig
 from .unreleased import ConstructedActor
 from .distributions import DEFAULT_POTION_EXPLORATION_ROOMS, resolve_room_ids
@@ -318,6 +319,7 @@ class TrainConfig:
     duration_s: float | None = None
     max_updates: int | None = None
     max_env_decisions: int | None = None  # cumulative actor decisions across restarts, including discarded rollouts
+    continuation: str = ""  # registered full-state fork; never uses initialize_ema
     exclude_seed_panels: tuple[str, ...] = ()
     initialize_ema: str = ""  # fresh run: copy released EMA into online weights and EMA, with fresh optimizer state
     combat_macro_experts: bool = False
@@ -788,6 +790,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["shared_action_heads"]
     if cfg.max_env_decisions is None:
         del d["max_env_decisions"]
+    if not cfg.continuation:
+        del d["continuation"]
     if not cfg.exclude_seed_panels:
         del d["exclude_seed_panels"]
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
@@ -1284,10 +1288,14 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
         net = load_teacher(ks.teacher, tok, catalog, cfg.model.config())[0].to(device)
     else:
         net = build_net(cfg, tok, catalog).to(device)
+    seed = (cfg.seed << 16) + (slot << 8) + incarnation
+    if cfg.continuation:
+        seed = int(np.random.SeedSequence((cfg.seed, slot, incarnation, cfg.run_start, 0x414354))
+                   .generate_state(1, dtype=np.uint64)[0])
     return TorchPolicy(net, tok, mode="sample", temperature=a.temperature, use_graphs=a.use_graphs,
                        weights=FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
                        route_min_group=a.min_group, route_max_batch=a.max_batch,
-                       seed=(cfg.seed << 16) + (slot << 8) + incarnation,
+                       seed=seed,
                        high_priority=cfg.topology == "threads", exploration_by_kind=cfg.ppo.exploration_by_kind,
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
@@ -1296,8 +1304,16 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
                        potion_exploration_rooms=cfg.ppo.potion_exploration_rooms)
 
 
+@dataclass
+class BranchProgress:
+    start_decisions: int
+    decisions: int
+    actor_ready: threading.Event = field(default_factory=threading.Event)
+
+
 def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tuple[RingSpec, Conn] | SegmentRing,
-               msg_q: Any, stop: Any, beat: Any, backlog: Any = None, decision_budget: int | None = None) -> None:
+               msg_q: Any, stop: Any, beat: Any, backlog: Any = None, decision_budget: int | None = None,
+               progress: BranchProgress | None = None) -> None:
     """One actor: E hosts, GPU inference, rollout recording -> learner (shm ring or shared ring)."""
     cfg = build(TrainConfig, cfg_d)
     check_practice(cfg)
@@ -1327,11 +1343,15 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
         reset_flags = training_reset_flags(reset_flags)
         tok.allow_hidden = True
     device = select_device(a.devices[slot % len(a.devices)] if a.devices else a.device)
-    torch.manual_seed(cfg.seed * 7919 + slot)
+    if progress is None:
+        torch.manual_seed(cfg.seed * 7919 + slot)
     if a.compile:
         import torch._dynamo as dynamo  # not "import torch._dynamo": that makes torch a local name of the function
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
     policy = acting_policy(cfg, tok, catalog, device, slot, incarnation)
+    if progress is not None:
+        # The learner restores its process-wide Torch RNG after the actor has built its network.
+        progress.actor_ready.set()
     ring: ShmRing | None = None
     hosts: list[Host] = []
     try:
@@ -1473,6 +1493,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
         def should_stop() -> bool:
             now = time.time()
             beat.value = now
+            if progress is not None:
+                progress.decisions = progress.start_decisions + actor.counters.decisions
             if gcp is not None and gcp.pending and actor.counters.batches >= 200:  # warm-up over (the rounds come
                 gcp.settle()  # after the first weights: wait_for_weights above)
             if now - t_check[0] > 1.0:
@@ -1482,6 +1504,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
             return stop.is_set()
 
         counters = actor.run(should_stop, max_decisions=decision_budget)
+        if progress is not None:
+            progress.decisions = progress.start_decisions + counters.decisions
         if decision_budget is not None:
             if counters.decisions == decision_budget:
                 assert isinstance(channel, SegmentRing)
@@ -1500,13 +1524,14 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
 
 
 def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
-                 stop: Any, resume: bool, backlog: Any = None, beat: Any = None) -> None:
+                 stop: Any, resume: bool, backlog: Any = None, beat: Any = None,
+                 progress: BranchProgress | None = None) -> None:
     """The learner; any exception is reported to the supervisor (``learner_error`` with the traceback) and a
     best-effort ``ckpt/crash-u<updates>.pt`` is written before the process exits non-zero (the supervisor then
     stops the run; ``--resume`` continues from ``ckpt/latest.pt``)."""
     state: dict[str, Any] = {}
     try:
-        _learner_loop(cfg_d, channels, msg_q, stop, resume, backlog, beat, state)
+        _learner_loop(cfg_d, channels, msg_q, stop, resume, backlog, beat, state, progress)
     except BaseException as e:
         import traceback
         crash = ""
@@ -1514,7 +1539,8 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | 
         if lr is not None and not isinstance(e, KeyboardInterrupt):
             try:
                 path = Path(state["ckpt"]).with_name(f"crash-u{lr.updates:06d}.pt")
-                lr.save(path, extra=state.get("extra"))
+                extra = state["branch_extra"](False) if "branch_extra" in state else state.get("extra")
+                lr.save(path, extra=extra)
                 crash = str(path)
             except Exception:  # noqa: BLE001 - best effort only
                 crash = ""
@@ -1528,7 +1554,8 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | 
 
 
 def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
-                  stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any]) -> None:
+                  stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any],
+                  progress: BranchProgress | None = None) -> None:
     cfg = build(TrainConfig, cfg_d)
     check_pipeline(cfg)
     check_dual(cfg)
@@ -1581,6 +1608,15 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     del teacher
     ckpt = run_dir / "ckpt" / "latest.pt"
     src = Path(cfg.resume_from) if cfg.resume_from else ckpt
+    branch = Branch.load(cfg.continuation, cfg.seed, cfg.combat_macro_experts) if cfg.continuation else None
+    if branch is not None:
+        assert progress is not None
+        while not progress.actor_ready.wait(0.1):
+            if stop.is_set():
+                return
+        if not resume or not src.is_file():
+            raise ValueError("Continuation requires a full parent or a registered branch checkpoint")
+        fresh_parent = branch.load_checkpoint(src, progress.start_decisions)
     if resume and cfg.resume_from and not src.exists():
         raise FileNotFoundError(f"--resume-from {src}: no such checkpoint")
     if cfg.migrate_public_history:
@@ -1628,7 +1664,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                                 migrate_random_ban_input=cfg.migrate_random_ban_input,
                                 migrate_fool_mech=cfg.migrate_fool_mech,
                                 migrate_crystal_mech=cfg.migrate_crystal_mech,
-                                migrate_class_deck_mech=cfg.migrate_class_deck_mech)
+                                migrate_class_deck_mech=cfg.migrate_class_deck_mech,
+                                require_ema_steps=branch is not None)
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -1640,6 +1677,19 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         initialize_from_ema(learner, cfg, vocab, catalog)
     extra = checkpoint_extra(cfg, vocab, catalog)
     state.update(learner=learner, ckpt=str(ckpt), extra=extra)
+    if branch is not None:
+        assert progress is not None
+        branch.start(learner, ck_extra, fresh_parent=fresh_parent, decisions=progress.start_decisions,
+                     run_start=cfg.run_start)
+
+        def branch_extra(complete: bool) -> dict:
+            if complete and progress.decisions != cfg.max_env_decisions:
+                raise ValueError("Actor decisions disagree with the exact continuation stop")
+            return extra | {"continuation": branch.checkpoint(
+                progress.decisions, progress.start_decisions, cfg.run_start, complete,
+            )}
+
+        state["branch_extra"] = branch_extra
     if os.environ.get("SPIRE_TEST_LEARNER_FAIL_AT"):  # tests: make the learner die after N updates
         fail_at = int(os.environ["SPIRE_TEST_LEARNER_FAIL_AT"])
     else:
@@ -1670,10 +1720,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     milestone = [milestone_index(learner.updates, ls.milestone_every_updates)]
 
     def save(reason: str, **more: Any) -> None:
-        learner.save(ckpt, extra=extra)
+        metadata = state["branch_extra"](exhausted_budget) if branch is not None else extra
+        learner.save(ckpt, extra=metadata)
         if milestone_index(learner.updates, ls.milestone_every_updates) > milestone[0]:
             milestone[0] = milestone_index(learner.updates, ls.milestone_every_updates)
-            learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=extra)
+            learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=metadata)
         msg_q.put(("checkpoint", 0, {"path": str(ckpt), "version": learner.version, "updates": learner.updates,
                                      "samples_seen": learner.samples_seen, "reason": reason,
                                      **({"ring_modes": seg_ring.mode_counts()} if ls.mode_diagnostics else {}), **more}))
@@ -2453,13 +2504,23 @@ class Supervisor:
         self.resume = resume
         self.run_dir = cfg.run_dir
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        state_path = self.run_dir / "train_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
+        if cfg.continuation:
+            start = int(state.get("decisions", 0))
+            next_limit = next((limit for limit in MILESTONES if limit > start), None)
+            if (not resume or cfg.topology != "threads" or cfg.actor.actors != 1 or cfg.learner.fast
+                    or cfg.learner.cuda_graphs or cfg.learner.compile or not cfg.learner.mode_diagnostics
+                    or cfg.learner.allow_ppo_config_change or cfg.learner.pipeline_prepare or cfg.learner.replica_device
+                    or cfg.initialize_ema or cfg.max_updates is not None or cfg.duration_s is not None
+                    or next_limit is None or cfg.max_env_decisions != next_limit):
+                raise ValueError(f"Continuation requires the registered eager learner and next exact stop {next_limit}")
+            Branch.load(cfg.continuation, cfg.seed, cfg.combat_macro_experts)
         # Actors must wait for this learner's first publication, including when resuming an older checkpoint.
         weights = self.run_dir / "weights"
         (weights / "LATEST").unlink(missing_ok=True)
         for acting in weights.glob("acting-*.pt"):
             acting.unlink()
-        state_path = self.run_dir / "train_state.json"
-        state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
         if not resume:
             for name in ("metrics.jsonl", "episodes.jsonl", "errors.jsonl", "train_state.json", "sampling.active.json",
                          "practice_episodes.jsonl", "scout_episodes.jsonl", "scout_boss_doors.jsonl",
@@ -2740,13 +2801,16 @@ class Supervisor:
                 errors.append(e)
                 stop.set()
 
+        start = int(self.agg.totals["decisions"])
+        progress = BranchProgress(start, start) if cfg.continuation else None
         learner = threading.Thread(target=guarded, args=(learner_main, cfg_d, ring, msg_q, stop, self.resume, backlog,
-                                                         lbeat), name="learner", daemon=True)
+                                                         lbeat, progress), name="learner", daemon=True)
         learner.start()
         decision_budget = (None if cfg.max_env_decisions is None else
-                           max(0, cfg.max_env_decisions - int(self.agg.totals["decisions"])))
+                           max(0, cfg.max_env_decisions - start))
         actors = [threading.Thread(target=guarded,
-                                   args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog, decision_budget),
+                                   args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog, decision_budget,
+                                         progress),
                                    name=f"actor{i}", daemon=True)
                   for i in range(cfg.actor.actors)]
         for a in actors:

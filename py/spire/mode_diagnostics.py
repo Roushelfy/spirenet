@@ -48,13 +48,15 @@ def norm(tensors: Sequence[Tensor]) -> float:
 
 class ModeDiagnostics:
     def __init__(self, model: nn.Module, in_combat: np.ndarray, advantage: np.ndarray,
-                 normalized_advantage: Tensor, returns: np.ndarray, *, teacher_policy: bool = False) -> None:
+                 normalized_advantage: Tensor, returns: np.ndarray, *, teacher_policy: bool = False,
+                 stage_parameters: Mapping[str, list[nn.Parameter]] | None = None) -> None:
         self.mode = in_combat
         self.advantage, self.normalized_advantage = advantage, normalized_advantage.detach().cpu().numpy()
         self.returns = returns
         self.parameters = parameter_partitions(model)
         self.owners = {id(p): name for name, params in self.parameters.items() for p in params}
         self.initial = {id(p): p.detach().clone() for params in self.parameters.values() for p in params}
+        self.stage_parameters = stage_parameters
         self.teacher_policy = teacher_policy
         self.objectives = (*OBJECTIVES, "teacher_policy") if teacher_policy else OBJECTIVES
         self.loss_terms = (*LOSS_TERMS, "teacher_policy") if teacher_policy else LOSS_TERMS
@@ -163,4 +165,11 @@ class ModeDiagnostics:
                                    else bool(step["applied_lrs"][name]) for step in self.steps),
             "parameter_displacement_l2": norm([p.detach() - self.initial[id(p)] for p in params]),
         } for name, params in self.parameters.items()}
-        return {"modes": modes, "partitions": partitions, "minibatches": self.steps}
+        result = {"modes": modes, "partitions": partitions, "minibatches": self.steps}
+        if self.stage_parameters is not None:
+            result["parameter_stage"] = {
+                name: {"trainable_parameters": sum(p.numel() for p in params if p.requires_grad),
+                       "parameter_displacement_l2": norm([p.detach() - self.initial[id(p)] for p in params])}
+                for name, params in self.stage_parameters.items()
+            }
+        return result

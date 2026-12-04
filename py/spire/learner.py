@@ -50,6 +50,7 @@ from torch import Tensor, nn
 
 from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, parse_advice
 from .mode_diagnostics import ModeDiagnostics, distribution
+from .continuation import ParameterStage
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
@@ -882,6 +883,7 @@ class Learner:
         self.shaping_start_update: int | None = None
         self._updates_offset = 0  # self.updates - self.version; immutable during training (read by prepare thread)
         self.ema = copy.deepcopy(self.model).eval().requires_grad_(False)
+        self.parameter_stage: ParameterStage | None = None
         self.tokenizer = tokenizer
         if cfg.exploration_choice_uniform:
             assert isinstance(tokenizer, Tokenizer), "choice-uniform exploration requires entity samples"
@@ -1339,8 +1341,11 @@ class Learner:
             if self.mode_diagnostics:
                 modes = (self.model.combat_rows(self.tokenizer, rb.samples)
                          if isinstance(self.model, RoutedSpireNet) else rb.in_combat)
-                diagnostics = ModeDiagnostics(self.model, modes, self._policy_advantages(rb, actual_pb),
-                                              tens.adv, rb.returns, teacher_policy=self.policy_teacher is not None)
+                diagnostics = ModeDiagnostics(
+                    self.model, modes, self._policy_advantages(rb, actual_pb), tens.adv, rb.returns,
+                    teacher_policy=self.policy_teacher is not None,
+                    stage_parameters=self.parameter_stage.partitions if self.parameter_stage else None,
+                )
                 diagnostic_inputs = self._mode_inputs(rb, modes, rows, pol_keep)
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
@@ -1485,6 +1490,8 @@ class Learner:
             metrics["crystal_mech_lr"] = float(lr * cfg.crystal_mech_lr_mult)
         if cfg.class_deck_mech_lr_mult != 1.0:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
+        if self.parameter_stage is not None:
+            self.parameter_stage.verify()
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -2797,10 +2804,18 @@ class Learner:
                 weight = ema_weight(self.cfg.ema_decay, self.expert_ema_steps[name])
                 self.expert_ema_steps[name] += 1
                 ema = self.ema.experts[name]
-                for avg, param in zip(ema.parameters(), net.parameters()):
-                    avg.lerp_(param, weight)
-                for avg, buf in zip(ema.buffers(), net.buffers()):
-                    avg.copy_(buf)
+                if self.parameter_stage is None:
+                    for avg, param in zip(ema.parameters(), net.parameters()):
+                        avg.lerp_(param, weight)
+                    for avg, buf in zip(ema.buffers(), net.buffers()):
+                        avg.copy_(buf)
+                else:
+                    for avg, param in zip(ema.parameters(), net.parameters()):
+                        if param.requires_grad:
+                            avg.lerp_(param, weight)
+                    for (relative, buf), avg in zip(net.named_buffers(), ema.buffers()):
+                        if f"experts.{name}.{relative}" not in self.parameter_stage.frozen_ema_buffers:
+                            avg.copy_(buf)
             self.ema_steps += 1
             return
         w = ema_weight(self.cfg.ema_decay, self.ema_steps)
@@ -2958,7 +2973,7 @@ class Learner:
              migrate_random_ban_input: bool = False,
              migrate_fool_mech: bool = False,
              migrate_crystal_mech: bool = False,
-             migrate_class_deck_mech: bool = False) -> dict[str, Any]:
+             migrate_class_deck_mech: bool = False, require_ema_steps: bool = False) -> dict[str, Any]:
         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
 
         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
@@ -2982,6 +2997,8 @@ class Learner:
         ck = torch.load(Path(path), map_location="cpu", weights_only=True)
         if ck.get("format") != 1:
             raise ValueError(f"{path}: unknown checkpoint format {ck.get('format')}")
+        if require_ema_steps and "ema_steps" not in ck["counters"]:
+            raise ValueError(f"{path}: registered continuation requires the saved EMA clock")
         # Missing optional fields in an older checkpoint mean their declared defaults.
         # Reconstructing the configs also rejects unknown fields instead of ignoring them.
         saved = dict(ck["config"])
