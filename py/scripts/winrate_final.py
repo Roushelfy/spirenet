@@ -17,10 +17,11 @@ from spire.evalpanel import make_panel
 
 from scripts.winrate_confirmation import paired_confirmation, plan_power, wilson_bound
 from scripts.winrate_development import checkpoint_key, score_grid
-from scripts.winrate_shards import atomic_json, digest, load_panel, read, source_files, verify_completed
+from scripts.winrate_shards import atomic_json, digest, load_panel, read, run_shard, source_files, verify_completed
 
 POWER_RNG = 2026120417
 BOOTSTRAP_RNG = 2026120431
+RETRY_ROUND_BUDGET_S = 1800
 
 
 def paired_development(p3: Path, p4: Path, selected: list[dict]) -> tuple[dict, np.ndarray, list[dict]]:
@@ -110,6 +111,27 @@ def confirmation_seeds(reserve: dict, sample_n: int, excluded: dict) -> list[str
     return seeds + list(additional.seeds)
 
 
+def retry_compute(phases: list[Path], scheduled_shards: int) -> dict:
+    observed, recovered = 0, 0
+    for phase in phases:
+        for stage in ("screening","ranking"):
+            for task in read(phase/f"{stage}-jobs.json")["tasks"]:
+                receipt = read(Path(task["output"])/"completed.json")
+                if not receipt["attempts"] or len(receipt["episodes"]) != task["stop"]-task["start"]:
+                    raise ValueError("the retry reserve requires complete development shard receipts")
+                observed += 1
+                recovered += len(receipt["attempts"]) > 1
+    upper = wilson_bound(recovered, observed, 1.64485362695)
+    reserve_tasks = math.ceil(scheduled_shards * upper)
+    minutes = math.ceil((RETRY_ROUND_BUDGET_S + 40)/60)
+    return {
+        "retry_wall_minutes":minutes,
+        "reserved_retry_gpu_hours":reserve_tasks*minutes/60,
+        "retry_budget_evidence":{"development_shards":observed,"development_shards_retried":recovered,
+                                 "one_sided_wilson95_retry_fraction_upper":upper,"reserved_retry_shards":reserve_tasks},
+    }
+
+
 def build_plan(study: Path) -> tuple[dict,dict,dict]:
     p3,p4=study/"p3",study/"p4"
     selection_path=p4/"selection.json"
@@ -149,6 +171,7 @@ def build_plan(study: Path) -> tuple[dict,dict,dict]:
         measured[role]=durations
         minutes[role]=max(wall[row["recipe"]],math.ceil((1.10*max(durations)+50)/60))
     first=sample_n//256*sum(minutes.values())/60
+    retry=retry_compute([p3,p4],sample_n//256*len(labels))
     plan={
         "phase":"P5","training_seeds":selection["training_seeds"],"game_version":"v0.114.0",
         "lineup":"IRONCLAD","ascension":10,"reset_flags":15131,
@@ -165,10 +188,11 @@ def build_plan(study: Path) -> tuple[dict,dict,dict]:
         "power":power,
         "evaluation":{"weights":"ema","inference":"greedy_eager","hosts":64,"reset_flags":15131,"max_attempts":2,
                       "max_episode_decisions":30000,"seed_rng":"no action sampling","shard_size":256,
-                      "round_budget_s":max(minutes.values())*60-40,
-                      "retry_policy":"Keep all finalized outcomes including invalids and caps. Retry only missing games."},
+                      "round_budget_s":max(minutes.values())*60-40,"retry_round_budget_s":RETRY_ROUND_BUDGET_S,
+                      "retry_policy":"Keep all finalized outcomes including invalids and caps. Retry only missing games. "
+                                     "The second attempt has a longer wall limit and the same game decision cap."},
         "compute":{"eval_wall_minutes":minutes,"initial_scheduled_gpu_hour_ceiling":first,
-                   "reserved_retry_gpu_hours":max(0.5,first*0.10),"allocated_hardware":"RTX PRO 6000 Blackwell Server Edition",
+                   **retry,"allocated_hardware":"RTX PRO 6000 Blackwell Server Edition",
                    "ranking_shard_wall_seconds":measured,
                    "threshold_rationale":"The larger of the P2-based cap and the slowest observed selected-policy ranking shard plus 10 percent and 50 seconds."},
     }
@@ -201,9 +225,10 @@ def register(study: Path) -> None:
     checkpoint_manifest=root/"checkpoint-inputs.SHA256SUMS"
     checkpoint_manifest.write_text("".join(f"{sha}  {path}\n" for path,sha in sorted(checkpoints.items())))
     files.append(checkpoint_manifest)
-    files.extend([study/"slurm/controlled-shards.sbatch",study/"slurm/final-decision.sbatch",
+    files.extend([study/"slurm/confirmation-shards.sbatch",study/"slurm/final-decision.sbatch",
+                  study/"slurm/recovery-verification.sbatch",study/"source/repair-evaluation-stage.py",
                   study/"source/launch-confirmation.py",study/"source/report-confirmation.py"])
-    for stage_file in ("eval_combat_macro.py","winrate_shards.py","winrate_confirmation.py","winrate_final.py"):
+    for stage_file in ("eval_combat_macro.py","winrate_shards.py","winrate_confirmation.py","winrate_final.py","winrate_recovery.py"):
         source=repo/"scripts"/stage_file
         path=root/"source"/stage_file
         shutil.copyfile(source,path)
@@ -231,9 +256,12 @@ def final_metrics(root: Path) -> dict:
     source_files(root/"inputs.SHA256SUMS")
     source_files(root/"checkpoint-inputs.SHA256SUMS")
     source_files(root/"final-jobs.SHA256SUMS")
-    if jobs["protocol_sha256"] != digest(root/"protocol.json") or jobs["panel"] != plan["panel"]:
+    if (jobs["protocol_sha256"] != digest(root/"protocol.json") or jobs["panel"] != plan["panel"]
+            or jobs["evaluation"] != plan["evaluation"]):
         raise ValueError("confirmation jobs differ from the preregistration")
     panel = load_panel(plan["panel"])
+    if len(panel["seeds"]) != plan["fixed_n"]:
+        raise ValueError("confirmation panel differs from the preregistered sample size")
     source_manifest_sha = digest(root/"inputs.SHA256SUMS")
     roles = plan["evaluation_order"]
     groups={role:{} for role in roles}
@@ -244,12 +272,18 @@ def final_metrics(root: Path) -> dict:
         if task["checkpoint"]!=plan["models"][role]:
             raise ValueError("shard changed its frozen policy")
         verified=verify_completed(task,panel,plan["panel"]["sha256"],source_manifest_sha)
+        if len(verified["attempts"])>plan["evaluation"]["max_attempts"]:
+            raise ValueError("confirmation shard exceeded its preregistered attempt limit")
         for row in verified["episodes"]:
             seed=row["seed"]
             if seed in groups[role]:
                 raise ValueError("duplicate sealed-panel outcome")
             groups[role][seed]=row
-        for attempt in verified["attempts"]:
+        for attempt_index,attempt in enumerate(verified["attempts"]):
+            expected_budget = (plan["evaluation"]["retry_round_budget_s"] if attempt_index
+                               else task["round_budget_s"])
+            if read(Path(attempt["launch"]))["round_budget_s"] != expected_budget:
+                raise ValueError("confirmation attempt differs from its registered wall budget")
             attempts_by_role[role]["attempts"]+=1
             attempts_by_role[role]["evaluated_decisions_observed"]+=attempt["observed_decisions"]
             attempts_by_role[role]["attempts_with_partial_decision_count"]+=not attempt["decision_count_complete"]
@@ -287,13 +321,34 @@ def final_metrics(root: Path) -> dict:
     return result
 
 
+def run_registered_shard(root: Path, index: int, grid_sha: str) -> None:
+    grid_path = root/"final-jobs.json"
+    if digest(grid_path) != grid_sha:
+        raise ValueError("frozen confirmation grid changed")
+    grid = read(grid_path)
+    if not 0 <= index < len(grid["tasks"]):
+        raise ValueError("out-of-range confirmation shard index")
+    task = grid["tasks"][index]
+    settings = grid["evaluation"]
+    previous = any((Path(task["output"])/"attempts").glob("[0-9]*"))
+    round_budget = settings["retry_round_budget_s"] if previous else task["round_budget_s"]
+    run_shard(task,grid["panel"],root/"source/eval_combat_macro.py",root/"inputs.SHA256SUMS",
+              settings["max_attempts"],round_budget,settings["hosts"])
+
+
 def main() -> None:
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode",choices=("register","score"))
+    parser.add_argument("mode",choices=("register","score","shard"))
     parser.add_argument("study",type=Path)
+    parser.add_argument("--index",type=int)
+    parser.add_argument("--jobs-sha256")
     args=parser.parse_args()
     if args.mode=="register":
         register(args.study)
+    elif args.mode=="shard":
+        if args.index is None or args.jobs_sha256 is None:
+            parser.error("shard requires --index and --jobs-sha256")
+        run_registered_shard(args.study/"p5",args.index,args.jobs_sha256)
     else:
         result=final_metrics(args.study/"p5")
         print(result["decision"], result["fixed_n"], result["paired_tests"]["comparisons"])

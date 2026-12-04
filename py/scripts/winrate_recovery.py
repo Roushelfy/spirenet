@@ -51,17 +51,17 @@ def indices(value: str) -> list[int]:
 def stage_allocations(records: list[dict]) -> list[Allocation]:
     state = []
     for row in records:
-        if "command" in row:
+        if row.get("gpu", False):
+            array = row["array"]
+            minutes = row["limits_minutes"]
+            stage = row["kind"]
+        elif "command" in row:
             command = row["command"]
             if "--gpus=1" not in command:
                 continue
             array = next(value.removeprefix("--array=") for value in command if value.startswith("--array="))
             minutes = int(next(value.removeprefix("--time=") for value in command if value.startswith("--time=")))
             stage = "final"
-        elif row.get("gpu", False):
-            array = row["array"]
-            minutes = row["limits_minutes"]
-            stage = row["kind"]
         else:
             continue
         state.extend(Allocation(row["job"], index, stage, minutes) for index in indices(array))
@@ -122,9 +122,11 @@ def evaluate_recovery(root: Path, stage: str, allocations: list[Allocation],
         else:
             expected = shard_seeds(task,panel)
             games, receipts = collect_attempts(out,task,panel["name"],expected,source_sha)
+            initial_minutes = attempts[0][0].limits_minutes
+            retry_minutes = budget.get("retry_wall_minutes",initial_minutes) if stage=="final" else initial_minutes
             item = {
                 "index":index, "task":task["id"], "scored_games":len(games), "missing_games":len(expected)-len(games),
-                "minutes":attempts[0][0].limits_minutes, "recorded_attempts":len(receipts),
+                "minutes":retry_minutes, "recorded_attempts":len(receipts),
                 "scheduled_tasks":[{"id":allocation.task_id,"state":state} for allocation,state in attempts],
             }
             if not item["missing_games"]:
