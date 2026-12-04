@@ -1,0 +1,254 @@
+"""Freeze and analyze a single fresh-panel Ironclad A10 confirmation."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+import subprocess
+
+import numpy as np
+
+from scripts.winrate_confirmation import paired_confirmation, plan_power, wilson_bound
+from scripts.winrate_development import checkpoint_key, score_grid
+from scripts.winrate_shards import atomic_json, digest, load_panel, read, source_files, verify_completed
+
+POWER_RNG = 2026120417
+BOOTSTRAP_RNG = 2026120431
+
+
+def paired_development(p3: Path, p4: Path, selected: list[dict]) -> tuple[dict, np.ndarray, list[dict]]:
+    p3_plan, p4_plan = read(p3/"protocol.json"), read(p4/"protocol.json")
+    panel = p3_plan["ranking_panel"]
+    if panel != p4_plan["ranking_panel"]:
+        raise ValueError("P3 and P4 development outcomes do not share the registered ranking panel")
+    p3_rows,p3_vectors = score_grid(p3,"ranking")
+    p4_rows,p4_vectors = score_grid(p4,"ranking")
+    if p3_vectors.keys() & p4_vectors.keys():
+        raise ValueError("duplicate selected-checkpoint development opportunities")
+    rows = {checkpoint_key(row):row for row in p3_rows+p4_rows}
+    outcomes = p3_vectors | p4_vectors
+    keys = [checkpoint_key(model) for model in selected]
+    if any(rows[k]["frozen_checkpoint"] != model for k,model in zip(keys,selected,strict=True)):
+        raise ValueError("frozen confirmation policy differs from its observed ranking policy")
+    return panel, np.column_stack([outcomes[k] for k in keys]), [rows[k] for k in keys]
+
+
+def check_exclusion(study: Path, seeds: list[str], phases: list[Path]) -> dict:
+    reserve = set(seeds)
+    if len(reserve) != len(seeds):
+        raise ValueError("confirmation pool includes duplicated seeds")
+    p2 = read(study/"p2/protocol.json")
+    registry = read(study/"panel-registration.json")["panels"]
+    pool = Path(registry["confirmation-reserve"]["path"])
+    archive = Path(read(study/"diagnostics/reproduction.json")["archive"])
+    checks = []
+    for path in sorted(Path(name) for name in p2["training"]["exclusion_paths"]):
+        if path == pool:
+            continue
+        used = set(read(path)["seeds"])
+        if reserve & used:
+            raise ValueError(f"confirmation seed overlaps the public or diagnostic panel {path}")
+        checks.append({"path":str(path),"sha256":digest(path),"intersections":0})
+    train_checks = []
+    for phase in [archive, *phases]:
+        logs = sorted((phase/"train").glob("*/episodes.jsonl"))
+        if phase != archive:
+            assigned = read(phase/"protocol.json")["configs"]
+            if {path.parent.name for path in logs} != set(assigned):
+                raise ValueError(f"{phase} lacks a registered training episode log")
+        for path in logs:
+            checked = 0
+            with path.open("rb") as stream:
+                sha = hashlib.sha256()
+                for raw in stream:
+                    sha.update(raw)
+                    seed = json.loads(raw).get("seed")
+                    checked += bool(seed)
+                    if seed in reserve:
+                        raise ValueError(f"confirmation seed appears in training/replay log {path}")
+            train_checks.append({"path":str(path),"sha256":sha.hexdigest(),"episodes_with_seed":checked,
+                                 "intersections":0})
+    for phase in phases:
+        for path in read(phase/"protocol.json")["configs"].values():
+            cfg = Path(path["path"])
+            if digest(cfg) != path["sha256"] or str(pool) not in read(cfg)["exclude_seed_panels"]:
+                raise ValueError(f"{cfg} did not exclude the frozen confirmation pool")
+    return {"pool_sha256":digest(pool),"panels":checks,"training_logs":train_checks}
+
+
+def build_plan(study: Path) -> tuple[dict,dict,dict]:
+    p3,p4=study/"p3",study/"p4"
+    selection_path=p4/"selection.json"
+    selection=read(selection_path)
+    if selection["training_seeds"] != [42001,42002,42003,42004,42005]:
+        raise ValueError("five distinct training seeds are required for frozen selection")
+    registry=read(study/"panel-registration.json")["panels"]
+    reserve=load_panel(registry["confirmation-reserve"])
+    excluded=check_exclusion(study,reserve["seeds"],[study/"p2",p3,p4])
+    model_for={role:selection[field]["frozen_checkpoint"] for role,field in (
+        ("challenger","challenger"),("R-star","strongest_distinct_reference"),("A0","released_baseline"))}
+    if model_for["challenger"]["sha256"] in {model_for["A0"]["sha256"],model_for["R-star"]["sha256"]}:
+        raise ValueError("the challenger must be distinct from the released and trained references")
+    labels=["challenger","A0"] if model_for["R-star"]["sha256"]==model_for["A0"]["sha256"] else [
+        "challenger","R-star","A0"]
+    models=[model_for[role] for role in labels]
+    rank_panel, observations, records=paired_development(p3,p4,models)
+    power=plan_power(observations,rng_seed=POWER_RNG,pool_size=len(reserve["seeds"]))
+    if power["fixed_n"] is None:
+        raise ValueError("the original reserve cannot meet the registered joint power rule at the planning effect")
+    sample_n=power["fixed_n"]
+    wall=read(p4/"protocol.json")["compute"]["eval_wall_minutes"]
+    measured={}
+    minutes={}
+    for role,row in zip(labels,records,strict=True):
+        durations=[]
+        for receipt in row["result_receipts"]:
+            path=Path(receipt["path"])
+            if digest(path)!=receipt["sha256"]:
+                raise ValueError("development receipt changed during the compute estimate")
+            durations.extend(attempt["process"]["wall_seconds"] for attempt in read(path)["attempts"]
+                             if attempt["process"] is not None and attempt["process"]["exit_code"]==0)
+        if not durations:
+            raise ValueError(f"{role} has no completed development shard wall times")
+        measured[role]=durations
+        minutes[role]=max(wall[row["recipe"]],math.ceil((1.10*max(durations)+50)/60))
+    first=sample_n//256*sum(minutes.values())/60
+    plan={
+        "phase":"P5","training_seeds":selection["training_seeds"],"game_version":"v0.114.0",
+        "lineup":"IRONCLAD","ascension":10,"reset_flags":15131,
+        "selected_checkpoint_selection_sha256":digest(selection_path),
+        "ranking_panel":rank_panel,"ranking_evidence":{role:row["result_receipts"] for role,row in zip(labels,records,strict=True)},
+        "panel_reserve":registry["confirmation-reserve"],"fixed_n":sample_n,"panel_slice":[0,sample_n],
+        "models":model_for,"evaluation_order":labels,
+        "statistical_rule":{"bootstrap_replicates":100000,"bootstrap_seed":BOOTSTRAP_RNG,
+                            "percentile_method":"inverted_cdf","lower_confidence_each":0.975,
+                            "nominal_one_sided_family_error":0.05,"threshold":0.0,
+                            "adopt_only_if_every_unique_paired_lower_bound_exceeds_threshold":True},
+        "power":power,
+        "evaluation":{"weights":"ema","inference":"greedy_eager","hosts":64,"reset_flags":15131,"max_attempts":2,
+                      "max_episode_decisions":30000,"seed_rng":"no action sampling","shard_size":256,
+                      "round_budget_s":max(minutes.values())*60-40,
+                      "retry_policy":"Keep all finalized outcomes including invalids and caps. Retry only missing games."},
+        "compute":{"eval_wall_minutes":minutes,"initial_scheduled_gpu_hour_ceiling":first,
+                   "reserved_retry_gpu_hours":max(0.5,first*0.10),"allocated_hardware":"RTX PRO 6000 Blackwell Server Edition",
+                   "ranking_shard_wall_seconds":measured,
+                   "threshold_rationale":"The larger of the P2-based cap and the slowest observed selected-policy ranking shard plus 10 percent and 50 seconds."},
+    }
+    return plan, {**reserve,"name":"sealed-confirmation","seeds":reserve["seeds"][:sample_n]}, excluded
+
+
+def register(study: Path) -> None:
+    plan, panel, excluded = build_plan(study)
+    root = study/"p5"
+    if root.exists():
+        raise FileExistsError(root)
+    for folder in ("logs","source","panels"):
+        (root/folder).mkdir(parents=True,exist_ok=False)
+    panel_path=root/"panels/confirmation.json"
+    atomic_json(panel_path,panel)
+    plan["panel"]={"path":str(panel_path),"sha256":digest(panel_path),"count":len(panel["seeds"])}
+    plan["registered_utc"]=datetime.now(timezone.utc).isoformat()
+    atomic_json(root/"protocol.json",plan)
+    atomic_json(root/"panel-exclusions.json",excluded)
+    repo=Path.cwd()
+    p4=study/"p4"
+    files=[Path(line.split("  ",1)[1]) for line in (p4/"inputs.SHA256SUMS").read_text().splitlines()]
+    files.extend([p4/"selection.json",panel_path,root/"protocol.json",root/"panel-exclusions.json"])
+    files += [Path(row["checkpoint"]) for row in plan["models"].values()]
+    files.extend([study/"slurm/controlled-shards.sbatch",study/"slurm/final-decision.sbatch",
+                  study/"source/launch-confirmation.py",study/"source/report-confirmation.py"])
+    for stage_file in ("eval_combat_macro.py","winrate_shards.py","winrate_confirmation.py","winrate_final.py"):
+        source=repo/"scripts"/stage_file
+        path=root/"source"/stage_file
+        shutil.copyfile(source,path)
+        files.extend([source,path])
+    with (root/"inputs.SHA256SUMS").open("x") as stream:
+        for path in sorted(set(files)):
+            print(f"{digest(path)}  {path}",file=stream)
+    tasks=[]
+    for role in plan["evaluation_order"]:
+        minutes=plan["compute"]["eval_wall_minutes"][role]
+        for start in range(0,plan["fixed_n"],256):
+            end=min(start+256,plan["fixed_n"])
+            tasks.append({"id":f"{role}-{start:05d}","checkpoint":plan["models"][role],"role":role,
+                          "start":start,"stop":end,"round_budget_s":60*minutes-40,
+                          "output":str(root/"final"/role/f"{start:05d}")})
+    jobs={"stage":"final","panel":plan["panel"],"protocol_sha256":digest(root/"protocol.json"),
+          "evaluation":plan["evaluation"],"tasks":tasks}
+    atomic_json(root/"final-jobs.json",jobs)
+    (root/"final-jobs.SHA256SUMS").write_text(f"{digest(root/'final-jobs.json')}  {root/'final-jobs.json'}\n")
+    print(f"Registered {plan['fixed_n']} paired seeds and {len(tasks)} independent tasks.")
+
+
+def final_metrics(root: Path) -> dict:
+    plan, jobs = read(root/"protocol.json"), read(root/"final-jobs.json")
+    source_files(root/"inputs.SHA256SUMS")
+    source_files(root/"final-jobs.SHA256SUMS")
+    if jobs["protocol_sha256"] != digest(root/"protocol.json") or jobs["panel"] != plan["panel"]:
+        raise ValueError("confirmation jobs differ from the preregistration")
+    panel = load_panel(plan["panel"])
+    roles = plan["evaluation_order"]
+    groups={role:{} for role in roles}
+    all_attempts=Counter()
+    for task in jobs["tasks"]:
+        role=task["role"]
+        if task["checkpoint"]!=plan["models"][role]:
+            raise ValueError("shard changed its frozen policy")
+        verified=verify_completed(task,panel,plan["panel"]["sha256"],digest(root/"inputs.SHA256SUMS"))
+        for row in verified["episodes"]:
+            seed=row["seed"]
+            if seed in groups[role]:
+                raise ValueError("duplicate sealed-panel outcome")
+            groups[role][seed]=row
+        for attempt in verified["attempts"]:
+            all_attempts["attempts"]+=1
+            all_attempts["evaluated_decisions_observed"]+=attempt["observed_decisions"]
+            all_attempts["attempts_with_partial_decision_count"]+=not attempt["decision_count_complete"]
+    seeds=panel["seeds"]
+    if any(rows.keys()!=set(seeds) for rows in groups.values()):
+        raise ValueError("the final paired panel is incomplete")
+    vectors=np.column_stack([[groups[role][seed]["result"]=="win" for seed in seeds] for role in roles])
+    stats=paired_confirmation(vectors,seed=plan["statistical_rule"]["bootstrap_seed"])
+    for role,out in zip(roles[1:],stats["comparisons"],strict=True):
+        out["reference"]=role
+    per_role={}
+    for role,rows in groups.items():
+        outcomes=Counter(row["result"] for row in rows.values())
+        failures=Counter((row.get("act",0),row.get("room",""),"+".join(row.get("enemies",[])),row["result"])
+                         for row in rows.values() if row["result"]!="win")
+        wins=outcomes["win"]
+        per_role[role]={"win_rate":wins/len(seeds),"outcomes":dict(outcomes),
+                        "absolute_wilson95":[wilson_bound(wins,len(seeds),z) for z in (-1.95996398454,1.95996398454)],
+                        "absolute_wilson95_one_sided_lower":wilson_bound(wins,len(seeds),-1.64485362695),
+                        "failure_strata":[{"act":k[0],"room":k[1],"encounter":k[2],"result":k[3],"games":n}
+                                          for k,n in sorted(failures.items())],
+                        "games_at_least_5000_decisions":sum(row["decisions"]>=5000 for row in rows.values())}
+    result={"fixed_n":plan["fixed_n"],"statistical_rule":plan["statistical_rule"],"models":plan["models"],
+            "game_version":plan["game_version"],"lineup":plan["lineup"],"ascension":plan["ascension"],
+            "per_role":per_role,"paired_tests":stats,"attempts":dict(all_attempts),
+            "decision":"adopt" if stats["passes_all"] else "retain_A0",
+            "challenger_point_estimate_at_least_90pct":per_role["challenger"]["win_rate"]>=0.90,
+            "retained_policy":plan["models"]["challenger" if stats["passes_all"] else "A0"]}
+    atomic_json(root/"results.json",result)
+    return result
+
+
+def main() -> None:
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode",choices=("register","score"))
+    parser.add_argument("study",type=Path)
+    args=parser.parse_args()
+    if args.mode=="register":
+        register(args.study)
+    else:
+        result=final_metrics(args.study/"p5")
+        print(result["decision"], result["fixed_n"], result["paired_tests"]["comparisons"])
+
+
+if __name__=="__main__":
+    main()
