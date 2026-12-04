@@ -147,6 +147,7 @@ def main() -> None:
     parser.add_argument("phase",type=Path)
     parser.add_argument("stage",choices=("screening","ranking","final"))
     parser.add_argument("--out",type=Path)
+    parser.add_argument("--require-complete",action="store_true")
     args = parser.parse_args()
     source_files(args.phase/"inputs.SHA256SUMS")
     source_files(args.phase/f"{args.stage}-jobs.SHA256SUMS")
@@ -155,6 +156,8 @@ def main() -> None:
     if args.out:
         atomic_json(args.out,plan)
     print(json.dumps(plan,indent=2))
+    if args.require_complete and any(plan[key] for key in ("waiting","retry","exhausted","finalize_on_cpu")):
+        raise SystemExit("the stage still has unverified receipts")
 
 
 if __name__ == "__main__":
