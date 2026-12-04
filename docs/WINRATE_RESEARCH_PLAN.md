@@ -1,131 +1,117 @@
-# Fixed C validation and C/A1 continuation
+# Continuous C research: bounded execution handoff
 
-**Status.** Both studies are complete.
-
-- The fixed evaluation compared C-fixed and A0 over 13,056 new seed pairs. C recorded 87.309% versus A0's 87.240%, with a paired difference of +0.069 percentage points and a 95% interval of −0.590 to +0.728 points. A0 remains the validated deployment baseline. [Formal validation report](https://github.com/Roushelfy/spire-advisor/blob/b2061fa335789167b01b2709c51a8b5f02ac7882/docs/experiments/c-validation-result.md)
-- The continuation comparison completed all nine exact 1M-decision runs and 18,688 development games. Staged C unfreezing averaged +1.465 percentage points over ordinary C continuation, with a 95% descriptive paired interval of −0.195 to +3.125 points. Both research routes retained their parents. The observed account-wide RTX Mid peak was 32 requested GPUs. [Continuation report](https://github.com/Roushelfy/spire-advisor/blob/b2061fa335789167b01b2709c51a8b5f02ac7882/docs/experiments/c-continuation-result.md)
-
+**Status:** prospective design, training, and validation tasks; this documentation change launches no jobs and does not implement the new protocol.
 **Updated:** 2026-12-04 (America/New_York).
 **Branch:** `research/combat-macro-policy`.
-**Reviewed implementation:** `6cddb03a038797210513ceb3b89489d5d7f576c3`.
+**Reviewed trainer:** `998080cd80bb80ebea9f1351b167b39290423ccb`.
 
-The canonical plan is **[Validate the current C policy and compare C/A1 continuation](https://github.com/Roushelfy/spire-advisor/blob/research/combat-macro-policy/docs/experiments/c-validation-and-continuation-plan.md)**. The immutable snapshot accompanying this handoff is [advisor commit `5e7f892`](https://github.com/Roushelfy/spire-advisor/blob/5e7f892a3f7b1a575cfefb72ff0e58d2d9d95d5b/docs/experiments/c-validation-and-continuation-plan.md). Record that plan revision and the actual implementation SHA in each new protocol.
+The canonical specification is [Continuous C improvement](https://github.com/Roushelfy/spire-advisor/blob/research/combat-macro-policy/docs/experiments/c-continuous-improvement-plan.md). This handoff pins [advisor revision `d20ac77`](https://github.com/Roushelfy/spire-advisor/blob/d20ac777c806dfe8bb51a5cfe007c115fbbe78cf/docs/experiments/c-continuous-improvement-plan.md). Record both that revision and the actual implementation SHA in every new registration. The [preceding V/U protocol](https://github.com/Roushelfy/spire-advisor/blob/5e7f892a3f7b1a575cfefb72ff0e58d2d9d95d5b/docs/experiments/c-validation-and-continuation-plan.md) is completed history.
 
-The [preceding C study](https://github.com/Roushelfy/spire-advisor/blob/15aa4a19254f58f7dd3a267b8e3d4ecbad103965/docs/experiments/c-specialist-status.md) is complete: C-LR25-both averaged 87.71% versus C-ref 85.74% across five development training seeds. The selected C won 913/1,024; A0 won 887 and A1-fixed 921. The old G2 condition did not pass, so it opened zero fresh confirmation games. The 0.05 A0 teacher follow-up was inconclusive. Preserve these results and the old gate record.
+## 1. Starting result and objective
 
-The new decision is to prioritize **V: fixed current C versus A0 confirmation**, while preparing **U: C-CONT, C-UNFREEZE10, and A1-CONT**. Preserve the existing 6M C allocation and add 3M for A1, for 9M scored decisions. The two C arms retain two complete independent actors; A1 retains its original single model. V is a prospective amendment with a new study identity, not a claim that the old G2 passed. U uses separate copies and cannot change V's frozen candidate or either parent reference. C remains the main research line; the final deployment objective is validated complete-run win rate across eligible policies.
+The [completed V report](https://github.com/Roushelfy/spire-advisor/blob/b2061fa335789167b01b2709c51a8b5f02ac7882/docs/experiments/c-validation-result.md) has C 11,399/13,056 = 87.309% and A0 11,390/13,056 = 87.240%, with difference +0.069 pp and paired 95% interval [-0.590, +0.728]. Retain A0 as the validated deployment baseline.
 
-The prior [A1 confirmation](https://github.com/Roushelfy/spire-advisor/blob/4fdf280dfe8bade469c3cb5a6f66936c18c500d3/docs/experiments/winrate-confirmation.md) found 86.61% versus A0's 86.78% on 13,312 fresh paired seeds, with difference -0.17 pp and 95% paired interval [-0.82, +0.48]. Its five-seed 1M-to-2M development mean gain was +0.00 pp. This supports a bounded A1 continuation check; it does not establish that the route is exhausted or that more training must improve it. A1's current opened-panel score is not a fresh superiority claim over C.
+The [completed U report](https://github.com/Roushelfy/spire-advisor/blob/b2061fa335789167b01b2709c51a8b5f02ac7882/docs/experiments/c-continuation-result.md) closes all nine exact 1M runs and 18,688 development games. C-CONT averaged 87.012%, C-UNFREEZE10 88.477%, and A1-CONT 87.370%. Their re-evaluated parents scored C 916/1,024 and A1 908/1,024. All nine endpoints stayed below their own parent. UNFREEZE10's +1.465 pp over C-CONT suggests reduced regression, not a new best C. Its screen means at 250k/500k/1M were 85.03%/88.67%/85.42%.
 
-## 1. V0: recover and lock the exact policies
+The new objective is to find and confirm a stronger C through a bounded research cycle. A 90% formal win rate is an aspiration. Do not claim a theoretical ceiling from a finite search or present the maximum development score as true win rate. A1 remains a fixed reference; no new A1 training is included.
 
-| Role | Identity and SHA-256 |
+| Role | Frozen initial identity |
 |---|---|
-| C-fixed / parent of the two C arms | C-LR25-both, seed 52004, 1M, EMA/greedy; `462b11ef53b633ec302d3d2b2f123c8566e360246a1d26ebbb53dd4f5517b3fd` |
-| A0 | S49 Ironclad EMA, version 41954; `7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686` |
-| A1-fixed / A1-CONT parent and U reference | A1-LR25, seed 42001, 1M, EMA/greedy; `bec4928456936f76dd154125a7797ad92f3017cb0d8140d699f7aee38470c8d0` |
+| C-anchor / initial working parent | C-LR25-both / 52004 / 1M, SHA-256 `462b11ef53b633ec302d3d2b2f123c8566e360246a1d26ebbb53dd4f5517b3fd` |
+| Validated incumbent | A0 S49 EMA / 41954, SHA-256 `7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686` |
+| A1 reference | A1-LR25 / 42001 / 1M, SHA-256 `bec4928456936f76dd154125a7797ad92f3017cb0d8140d699f7aee38470c8d0` |
 
-Hash-check the artifacts and materialize C-fixed/A0's raw paired development rows, panel/selection/runtime receipts, and old deferred-G2 identity. U needs both parents' full online/EMA/Adam/counters/normalization/RNG states and resolved configurations. If inference used an EMA export, hash it separately and verify tensor correspondence rather than assuming it contains training state. A1-fixed and C-fixed stay immutable; trainable copies use new paths and identities. Missing A1 optimizer or clock state blocks that arm rather than authorizing an EMA-only reinitialization.
+Keep these artifacts immutable. A working parent or candidate is a separate full checkpoint with its own provenance. Retain game v0.114.0, standard Ironclad A10, RESET 15131, public observations, no card bans, the original reward/GAE, legal candidates, full-run histories and EMA/greedy policy-only inference. Both C experts stay complete and independent. Completed V/U decisions, old G2 and old resource reserves remain unchanged.
 
-Retain game v0.114.0, standard Ironclad A10, no card bans, RESET 15131, public observations, pinned Host/tokenizer/catalog/vocabulary, rules, and policy-only EMA/greedy inference. Publish readable small manifests and paired tables alongside hashes.
+## 2. D0: explain repeatability and pin the evaluator
 
-## 2. V1: register a bounded two-policy confirmation
+Recover old/new raw outcomes and contracts for the fixed parents: old C 913 to new 916 and old A1 921 to new 908 on the named ranking panel. A changed complete source guard explains the cache rejection, not the outcome differences themselves. Do not assume a bug or a changed panel without evidence.
 
-The default policies are **C-fixed and A0**. Freeze the exact challenger; do not use the five-seed average or select another checkpoint during evaluation. A1-fixed is optional descriptive secondary evidence in V, with identity/rules/cost registered before any new outcomes. This is separate from U's required A1-CONT arm and does not gate the primary result. Even with A1-fixed, primary statistics use only `[C-fixed, A0]`; a three-column `passes_all` would incorrectly restore the old A1 condition. Never substitute an A1-CONT or C continuation checkpoint during V.
+Join exact seed lists and hashes; compare EMA acting tensors, tokenizer/catalog/Host/game/flags, evaluator source, precision, backend, GPU/software, batching and action ordering. Use archived traces first, then a registered mix of changed-outcome and stable opened seeds to locate the first observation/action/Host divergence. At most **128 complete diagnostic games total**, counting all policy/config repetitions, are allocated. These intentionally selected cases do not estimate win rate.
 
-Compute N from **current 52004/1M versus A0** paired development outcomes. Do not reuse C2's 14,080-seed three-policy preflight.
+Exit with an explained stable contract, or pause new scored work on unresolved identity/semantic differences. Characterize numerical variability if present; do not assert deterministic full-game replay without evidence. Preserve old reports if a genuine correction changes the new contract. Pin an independent evaluator/Host snapshot for the entire cycle while recording changing training implementations separately. If source guards currently couple them, add a new versioned binding rather than bypassing checks. Re-evaluate incompatible references within the budget.
 
-| Field | Contract |
-|---|---|
-| Planning effect | C win probability = A0 + 0.01; current two-column `alternative()` rule, preserving A0's marginal |
-| Power | 20,000 simulations per examined N; fixed RNG; lower 95% Monte Carlo Wilson bound at least 80% |
-| N grid/cap | Multiples of 256, at or above 4,096 and any larger analytic starting estimate; hard maximum 16,384 |
-| Scored games | `2N`, at most 32,768 |
-| Final statistic | 100,000 paired bootstrap replicates, fixed RNG, `inverted_cdf` quantiles |
-| Primary success | C minus A0 two-sided 95% interval lower bound strictly greater than zero |
+## 3. D1: score the saved 500k policies
 
-The exact N remains to be calculated. Verify the planning proxy against the finite bootstrap rule on the new pair, recording numerical tolerance/results. If the cap cannot meet the power target, resize prospectively or defer; do not silently expand the panel.
+Freeze C-CONT and C-UNFREEZE10 at additional 500k for seeds 54001-54003, with their exact checkpoint and milestone receipts. Score all six on the existing opened 1,024 ranking seeds under D0's contract. The ceiling is **6,144 candidate games + 1,024 C-anchor reference games = 7,168**, using a compatible parent cache when available. No new training is needed.
 
-**Existing capability:** `winrate_confirmation.py` already accepts two or three policy columns. **Required adaptation:** `winrate_final.py` registration/orchestration is coupled to the old broad-study P2/P3/P4/R-star/P5 records and uses an unbounded planner option. Add a distinct fixed-policy-pair protocol adapter that preserves old studies and enforces the new identities, gates, exclusions and finite budgets. Do not disable old checks or forge their selection records.
+Report every checkpoint, arm mean/worst seed, paired comparisons, and original screen curves. This is newly registered development evidence; it cannot rewrite U's fixed-1M failure or use opened V seeds as fresh confirmation. Select at most one D1 nominee by ranking wins, smaller training seed, then arm ID; ties retain C-anchor. A strict improvement can become a provisional working parent after identity checks. Otherwise use C-anchor. Freeze the common parent before round 1.
 
-Freeze a fresh panel disjoint from all training/replay, opened evaluation/diagnostic, and prior sealed seeds. Before any U rollout, add V's panel to U's exclusions. Reuse shard identity/receipt/missing-only retry mechanisms. Bind protocol, panel, source, checkpoint, job-grid and runtime hashes. V files must not point to mutable U `latest.pt` outputs.
+## 4. New round protocol and first matrix
 
-A launch/pairing smoke may use at most 64 opened diagnostic games in total; it cannot change the chosen policy. Register N, analysis, compute caps, retries and all identities before scored jobs. Adding A1 costs another N games and requires an explicit allocation and secondary-analysis contract.
+Prepare a distinct mode such as the proposed `c_continuation_round_v1`. Do not mutate the semantics of the completed `fixed_nine_run_continuation_v1`. Each round has at most three arms, three paired new continuation seeds and exactly 1M new decisions per run: **at most 9M per round, 27M across three rounds**.
 
-## 3. V2: evaluate and apply the fixed decision
+| Round 1 arm | Absolute base LR | Prefix schedule in both experts |
+|---|---:|---|
+| C-UNFREEZE10, matched control | 7.5e-6 | Frozen before 100k, then fully trainable |
+| C-SUFFIX100 | 7.5e-6 | Frozen for all additional 1M decisions |
+| C-UNFREEZE10-LR50 | 3.75e-6 | Same 100k schedule as the control |
 
-Preserve all completed losses, invalid-action failures and decision/turn caps under the registered denominator. Retry only unresolved infrastructure outcomes with the same task identity. Count retries and failed launches in compute. If outcomes remain missing, report incomplete confirmation; do not drop them, replace seeds, switch checkpoints, or append N after inspecting results.
+Preserve other PPO/EMA/Adam/normalization/schedule/acting/filtering settings and the common parent. Teacher and kickstart stay off. Relative to each expert root, trainable suffixes are `blocks.6.*`, `blocks.7.*`, `out_norm.*`, `act_refs.*`, `act_ctx.*`, `act_score.*`, `val_dist.*`, and `aux_head.*`; all other parameters and relevant buffers are the prefix.
 
-- Lower bound greater than zero: confirm this exact C improves on A0; promote it to the validated strategy baseline after applicable inference integration checks.
-- Interval includes zero: report uncertainty and keep A0 deployed while C research continues.
-- Upper bound less than zero: retain A0 and diagnose paired failures.
+Use exact common stop/save/resume nodes **100k, 250k, 500k and 1M** in every arm. Score the last three. Proposed new seeds are 55001-55003, 55101-55103 and 55201-55203 across the three possible rounds, subject to collision checks and replacement before outcomes. These are new stochastic forks conditional on a selected parent, not independent retrainings of the entire architecture.
 
-This is a fixed-policy claim, not proof of superiority to A1 or of an average training-method effect. Once opened, V's seeds cannot confirm a later tuned candidate and remain excluded from training/replay.
+## 5. Required implementation changes and checks
 
-## 4. U0: prepare C stages and native A1 continuation
+The reviewed source already supports the old parameter-stage, partial EMA exclusion, exact-budget and one-time RNG behavior. The new matrix still requires concrete extensions:
 
-The scored comparison is **3 arms x 3 new continuation seeds x 1M additional decisions = 9M**, comprising C 6M plus A1 3M. The two C arms restore the same full C parent and retain its LR `7.5e-6`, global KL/clipping, reward/GAE, EMA/acting, confidence thinning, auxiliary coefficients, and inherited schedule/counter ages. Their only treatment difference is the initial parameter-training schedule.
+1. **Explicit protocol fields.** Stop deriving architecture from arm position/name. The existing `SUITES = {C: ARMS[:2], A1: ARMS[2:]}` would send the third new C arm down A1's path. Drive seeds, parent roles, LR, schedules, stops, scored checkpoints and contrast names from the new registration; preserve old v1 analysis. Final-confirmation orchestration needs a new registration for the actual cycle nominee, incumbent, selection and reserve, rather than reusing old C-fixed/G2 identities.
+2. **One-time LR migration.** `parent_info()` hard-checks 7.5e-6, `Learner.load()` checks PPO configuration and the supervisor rejects broad `allow_ppo_config_change`. Permit only the registered first-fork base-LR difference, retaining all other checks. Fully restore original Adam/EMA/counters, then compute rates from target absolute LR, inherited update age and group multipliers. Ordinary resume strictly matches the saved target config and never halves rates again. Do not use a transient KL-braked group rate as the base LR.
+3. **Schedule-driven stages.** Current stages are applied at process start. An unfreeze point must coincide with a common registered stop, or all arms require an added common stop. C-SUFFIX100 stays frozen through every resume and final update. End-of-budget metadata must describe what actually happened, not a hypothetical later unfreeze.
+4. **Legal descendant-parent forks.** Current fresh-parent handling rejects existing continuation metadata and hard-codes a 1M parent lineage. Accept a verified parent from a prior branch under a new registration; archive its metadata as provenance, preserve full states, and record actual parent lineage. A U 500k checkpoint has 1.5M lineage age. New local decisions start at zero; inherited learner counters and the parent's `initial_updates` remain unchanged.
+5. **RNG and self-contained inputs.** First fork loads the parent, then initializes registered new actor/environment/Torch/PPO/filter streams once. Same-branch resume restores branch RNG. Record actual `run_start` and do not promise unsaved game-state restoration. Own copies of exclusion manifests must survive deletion of unrelated worktrees.
+6. **Freeze invariants.** Frozen parameters have `grad=None`, unchanged Adam moments/steps, independently unchanged online/EMA tensors and relevant buffers. Suffixes and expert EMA clocks continue. Check all milestones for full-budget freezing. Unfreeze without resetting state or copying online into EMA.
+7. **Later expert isolation, if selected.** A fully frozen expert still acts and provides values. Its optimizer/EMA/expert clock must not advance; handle frozen-only and mixed-mode batches safely. Extend per-expert masks and accepted-update logic rather than using a global prefix-freeze flag.
 
-| Arm | First 100k new decisions | Remaining 900k |
-|---|---|---|
-| C-CONT | All parameters train | All parameters train |
-| C-UNFREEZE10 | Only the specified final blocks/heads of each independent expert train | All parameters train |
-| A1-CONT | All original single-model parameters train | All parameters train |
+Use fixed real replay to check old UNFREEZE10 equivalence, C-SUFFIX100 invariance across all resumes, LR migration without repeated scaling, cross-round forks versus ordinary resume, correct lineage/budgets, and old-protocol compatibility. Add combat-only/macro-only/mixed tests only if whole-expert isolation is selected. All fixed replay checks share **at most one allocated GPU-hour inside the cycle cap**. New rollout probe allowance is zero.
 
-A1-CONT restores its own selected A1-LR25 full checkpoint and resolved low-LR recipe. Preserve its online/EMA/Adam, return moments, LR/shaping age, learner counters, and actual single `ema_steps`. Record the resolved LR rather than overwriting it with C's value. Keep the native `SpireNet`, one AdamW, and ordinary single-model EMA; do not add expert routing, expert clocks, specialist LR controls, teacher losses, or a freezing treatment. Verify that saved EMA age exists rather than silently using a legacy fallback. Common diagnostic/receipt code must support the `shared` parameter partition and cannot require `experts.*`, `accepted_experts`, or expert-clock histories.
+## 6. Development evaluation and next-round decisions
 
-Check A1's recorded learner backend: current per-update milestone diagnostics require eager execution. If a backend change is necessary, register and verify it before scoring; do not silently change the recipe. The original single-model continuation path already exists. New common fork/boundary/receipt features must preserve its unchanged-update behavior.
+Before cycle training, freeze disjoint screen/ranking panels for all three possible rounds (256/1,024 seeds each), a separate common nomination panel (1,024), and a sealed final reserve of at most 16,384. When generating them, exclude all known prior training/replay, opened development/diagnostic and prior-sealed seeds, and ensure every new panel/reserve is mutually disjoint. Exclude all evaluation seeds from cycle rollouts/replay and preserve historical exclusions. D0/D1 use opened panels only. Keep final outcomes sealed until the final protocol; changing training implementations cannot change the fixed evaluator contract silently.
 
-Match the new environment-decision budget, game/observation/objective contract, seed-to-stream rules, and evaluation opportunities across all arms. Record inherited recipe differences, effective rows/exposures/staleness and actual GPU cost. A1 and C have different selected parents and prior histories, so cross-route results estimate practical continuation performance, not a causal architecture effect.
+Each completed run screens 250k, 500k and 1M. Select **one checkpoint per run** by screen wins, then earlier milestone, then hash, freezing all selections before ranking. Rank every selected policy, including controls and poor screen results: nine for three arms, or fewer only for a smaller matrix registered before outcomes. Unused slots do not authorize extra seeds, arms or rankings. Report full curves and all 1M collection costs. The new recipe estimand is **screen-selected policy performance with equal training budgets and selection opportunities**, not a fixed-1M endpoint effect. Do not retroactively apply it to U.
 
-For C-UNFREEZE10 only, the allowlist relative to each `experts.combat.` / `experts.macro.` root is `blocks.6.*`, `blocks.7.*`, `out_norm.*`, `act_refs.*`, `act_ctx.*`, `act_score.*`, `val_dist.*`, and `aux_head.*`. Freeze all remaining existing parameters, including embeddings, inputs, conditioning and mechanism modules. Do not add a new scalar value head or share the experts' early layers. Export and hash the actual complete parameter/buffer manifest. C-CONT and A1-CONT remain fully trainable.
-
-For the C freezing treatment, construct and load the full optimizer before the mask. Keep parameter groups/order and existing per-parameter Adam moments/steps. Frozen parameters have `requires_grad=False` and `grad=None`; do not rebuild groups or simulate freezing with LR=0. Add parameter-level EMA masking: frozen online and EMA tensors each retain their own values, while active suffixes and expert EMA clocks advance. Unfreeze without resetting moments, copying online into EMA, or restarting clocks/schedules. Check mutable and nonpersistent buffers. Keep both all-trainable controls on their original optimizer/EMA update paths.
-
-The first implementation uses the same exact internal 100k stop/finalize/save/resume in all three arms; only C-UNFREEZE10 changes its training scope. C-CONT and A1-CONT remain fully trainable. This boundary is not scored. Save the appropriate single-model or paired checkpoint, match actor restart effects and account for queued/dropped rows. Measure 100k by this branch's new generated decisions, not parent age or accepted learner rows.
-
-Keep inherited learner counters separate from new-directory generated decisions; never copy the parent's `train_state.json`. Every milestone uses its own arm's same parent `initial_updates`: C's offset for the two C arms and A1's offset for A1-CONT. Do not force their counters or EMA ages to match. Add architecture/parent identity and stage metadata (`stage_for_next_update`, local decisions, boundary identity, parameter-manifest hash, and fork-initialization flag) bound to the checkpoint and run-state receipt. A1's stage is always `full` and must not trigger C's mask handler or fabricated expert state. Reapply actual masks before training after resume; ordinary `state_dict` does not preserve `requires_grad`.
-
-On first branch creation, restore the appropriate parent then initialize the registered new environment/actor, learner/shuffle, and confidence-filter RNG streams. Match assignment rules across arms per replicate and distinguish the three seeds. These are three new stochastic continuation forks of each selected parent, not independent S49-to-parent retrainings. Ordinary branch resume restores that branch's learner RNG and never repeats fork reseeding. Current actor/game state is not seamlessly restored; preserve and record its `run_start` restart semantics.
-
-The existing code supports whole-expert accepted updates and local-budget milestones. Parameter stages, partial EMA exclusion, persistent stage state and the one-time branch RNG contract still require implementation. Verify only the concrete risks with fixed real replay: freezing-off equivalence, frozen tensors/Adam/EMA/buffers unchanged with existing momentum, correct unfreezing, and deterministic learner resume across the boundary. Add A1's exact single-model restore, ordinary-update parity, single EMA clock/RNG preservation at the common restart, and immutable-reference checks.
-
-Optional C probes retain the separate aggregate 65,536-decision ceiling, one 32,768-decision probe per C arm including failed attempts. A1 uses compatible existing timing evidence and zero-environment restore/replay checks by default; any extra A1 rollout probe needs its own recorded allowance before collection. No full historical reproduction is required.
-
-## 5. U1-U2: nine exact runs and fixed-endpoint comparisons
-
-Proposed seeds are 54001-54003 in all three arms; check manifests and register replacements before launch. Each of nine runs generates 1M additional decisions. Save and screen additional 250k, 500k, and 1M checkpoints. Both parents were selected at 1M, so each endpoint is approximately 2M along its own lineage.
-
-The primary C exploratory comparison remains **C-UNFREEZE10 versus C-CONT at the fixed additional 1M endpoint**, over three matched continuation seeds. Add each arm versus its own frozen parent and each C arm versus A1-CONT as descriptive practical comparisons. Rank every valid endpoint regardless of earlier screening order. Early checkpoints show curves and cannot replace the primary endpoint or get undeclared ranking opportunities.
-
-| Development allocation | Games |
+| Per-round allocation | Maximum games |
 |---|---:|
-| 3 arms x 3 seeds x 3 milestones x 256 screen | 6,912 |
-| 3 arms x 3 seeds x 1 fixed endpoint x 1,024 ranking | 9,216 |
-| C-fixed once on both panels, cache eligible | 1,280 |
-| A1-fixed once on both panels, cache eligible | 1,280 |
-| **Maximum / with both valid parent caches / with one** | **18,688 / 16,128 / 17,408** |
+| 3 arms × 3 seeds × 3 milestones × 256 screen | 6,912 |
+| 3 arms × 3 seeds × 1 selected checkpoint × 1,024 ranking | 9,216 |
+| Working parent and distinct C-anchor, each on both panels | 2,560 |
+| **Maximum** | **18,688** |
 
-Reuse the existing disjoint opened panels, excluded from V and training. Validate cache checkpoint/panel/Host/source/inference identity. A1 adds 2,304 screen plus 3,072 ranking games, totaling 5,376 candidate evaluations; its parent adds up to 1,280 more if cache is invalid. Extra references or early-checkpoint ranking require a separate allocation.
+Deduplicate identical references and accept only exact compatible caches. A0/A1 are not extra per-round reference allocations. New panels prevent direct comparison of raw percentages across rounds; use contemporaneous paired reference contrasts, then the common nomination panel. Do not pool rounds with different parents/recipes/panels as nine independent training seeds.
 
-Report all seed outcomes, C-UNFREEZE10 minus C-CONT, each arm minus its own parent, and both C/A1 contrasts, with descriptive paired continuation/game-seed resampling. Common game seeds do not multiply independent scenario counts, and three forks do not replicate parent selection. Show new decisions, effective training exposures/filtering and GPU-hour curves.
+Publish all results and candidate-control/own-parent/anchor differences with descriptive continuation/game-seed resampling. Report unique applied rows separately from exposures, plus staleness, filtering, KL/parameter displacement and GPU-hours. A useful recipe signal is +0.5 pp mean selected-policy improvement over its parent, at least 2/3 positive own-parent seed differences, and positive mean versus control for an innovation. It guides replication, not formal proof.
 
-Completeness is contrast-specific: six C endpoints for the primary C comparison, six involved endpoints for each C/A1 contrast, and three endpoints plus its parent reference for an own-parent comparison. All nine endpoints are required for the complete wave summary and cross-route nomination. A1 being incomplete does not block valid complete C analysis. For an incomplete contrast, publish partial evidence descriptively and do not claim its advancement rule passed. Never replace seeds, alter denominators, or selectively rerun completed unfavorable results.
+Require three complete runs for a recipe claim and six for a paired two-recipe claim. Do not replace bad seeds, discard losses or selectively rerun a completed unfavorable result. At most one new nominee per round is chosen by ranking wins, smaller seed, then arm ID. Updating the working parent requires a score strictly above both current parent and C-anchor on this round's panel; otherwise use the stronger reference, retaining the current parent on an exact tie. Keep C-anchor immutable and record any return to it. An isolated candidate without a recipe signal is not evidence of stable improvement.
 
-C-UNFREEZE10 retains its development targets: +0.5 pp mean endpoint improvement over C-fixed, positive mean versus C-CONT, and positive treatment differences in at least two of three seeds. For A1-CONT and C-CONT, the continuation target is +0.5 pp mean over their own parent, with positive parent differences in at least two of three seeds. These guide further replication, not proof from three forks. No extra replicas, longer runs, or broad A1 sweep are automatically funded.
+After each completed round, register the next common parent, control and at most two one-factor candidates before collecting outcomes. Allowed within-cycle choices are new-seed replication, freeze durations at common stop nodes, base LR within 1.875e-6–7.5e-6, and technically verified combat-only/macro-only learning. Use the evidence-driven decision table in the canonical plan. After two unhelpful rounds for a mechanism, retire that configuration family and use a remaining allowed diagnostic/replication round or close the cycle. No extra grids, teacher, new rewards, sampling curriculum, architecture sharing or search are implicitly authorized by unused budget.
 
-Maintain separate best-C and best-A1 research checkpoints. Within each route, order endpoints by ranking wins, then smaller training seed, then fixed arm ID. Replace that route's parent only on a strictly higher same-panel score; ties retain parent. A1 does not consume a C experiment slot. Losing less than C-CONT while staying below C-fixed is not a new best C.
+## 7. Common nomination and sole final confirmation
 
-After the complete wave, report the strongest development candidate across routes with the same fixed ordering, retaining the then-current incumbent on a score tie when it is in the evaluated pool. This only nominates a future protocol; it does not change deployment. Expand A1 work if continuation gains replicate; if it stalls while C improves, keep most resources on C. Promising C improvements may later receive bounded A1 ablations. Final deployment is decided by validated win rate.
+Freeze the pool before opening its common panel: C-anchor, at most one D1 nominee, at most one nominee from each of three rounds, and the currently validated incumbent. Deduplicate; at most **six policies × 1,024 = 6,144 games**. Select a new C only if its score strictly exceeds both C-anchor and the validated incumbent. Tie-break eligible new candidates by wins, less cumulative lineage training, then hash; ties with references retain references. If no new candidate qualifies, skip confirmation. Do not re-test the unchanged old C to fill a slot.
 
-A future U candidate needs another fresh confirmation, compared with the then-current validated/deployed incumbent. If V has promoted C-fixed, beating old A0 alone is insufficient to replace C-fixed.
+The default final pair is the one frozen new C and the then-current validated incumbent, currently A0. No third C-anchor or A1 final arm is included. From this exact pair's common-panel joint outcomes, preregister bounded power: +1 pp planning alternative preserving the reference marginal; 20,000 simulations; lower 95% Monte Carlo Wilson power bound ≥80%; N in multiples of 256, at least 4,096 and any larger conservative analytic start, at most **16,384**. Verify the planning approximation against the final test. Exact N is not known yet.
 
-## 6. Allocation, artifacts, and immediate order
+Freeze N, reserve prefix, checkpoint/source/runtime identities, fixed RNGs, retries and compute before outcomes. The final test uses 100,000 paired bootstrap replicates and `inverted_cdf`; require the two-sided 95% difference interval's lower bound >0. Preserve losses/caps and retry only unresolved infrastructure cases. Missing rows mean incomplete results. No appended seeds, switched candidate or second test after looking. If required power or compute cannot fit, defer.
 
-V allows at most 32,768 scored games plus 64 opened diagnostic smoke games. U allows 9M scored decisions plus at most 65,536 unscored C probe decisions, totaling at most 9,065,536 new decisions, and at most 18,688 development games (16,128 with both valid parent caches; 17,408 with one). These are new allocations; preserve the closed prior study and its remaining 106,784 decisions. A1-CONT does not add an A1 evaluation arm to V.
+This cycle has **at most one final test after all development**. There is no automatic next cycle that resets the testing count; a future programme extension must register cumulative error control, such as a fixed test count with allocated familywise alpha or an alpha-spending schedule. Successful confirmation supports this fixed policy under its contract; apply inference-integration checks before deployment. Otherwise retain the validated incumbent and close the cycle with the full evidence.
 
-Before launch, freeze numeric GPU/CPU/wall caps from actual hardware and compatible measured rates. Budget V at the slower policy rate; sum U's arm-specific training/evaluation estimates, using conservative compatible rates where needed. Add 25% contingency including ordinary retries. Include all evaluations, common restarts, failed launches, probes and audits. The 50% increase in scored decisions is not an assumed 50% increase in GPU cost. Keep total concurrent V/U work within the recorded account-wide 32-GPU ceiling, considering other active tasks. V is the first scored priority; U engineering can proceed in parallel.
+## 8. Compute ledger, autonomous transitions and immediate work
 
-Use a new root such as `runs/c-validation-continuation/<study-id>/` with independent `validation/` and `continuation/` evidence. Publish accessible small manifests and summaries with exact plan/code/checkpoint hashes. Keep formal V outcomes, exploratory U outcomes, and power simulations distinct.
+| Whole-cycle item | Ceiling |
+|---|---:|
+| New scored training | 27M decisions, at most three 9M rounds |
+| D0 + D1 + three round evaluations + nomination | 128 + 7,168 + 56,064 + 6,144 = **69,504 games** |
+| Sole final confirmation | At most **32,768 games** |
+| All new evaluation games | At most **102,272** |
+| Rollout probes | **0** |
+| All compute | **100 allocated GPU-hours / 800 allocated CPU-hours**, including replay, analysis, failed starts and retries |
+| Concurrency | **32 account-wide queued + running rtx-mid GPU requests**, including other work |
 
-The original execution order was to recover the frozen policy identities and register V, then verify the C and A1 continuation paths before releasing the nine registered U runs. The linked reports record the actual implementation revisions, environment identities, allocation receipts, and study decisions.
+These are prospective planning limits, not jobs already launched or guaranteed runtime. Before each phase, freeze numeric wall/GPU/CPU limits from actual slow-task rates with 25% contingency inside the whole-cycle cap. The single-GPU-hour replay allowance is included. Keep completed actual usage plus pending/active maximum reservations, the proposed phase and retry headroom within the ceilings. Reserve nomination/final-confirmation capacity before admitting optional later rounds. Do not start an unaffordable balanced round or truncate it based on observed performance.
+
+Within this plan, the executing cluster agent may advance after a completed stage and recorded decision without waiting for a user response for each ordinary registered choice. It must pause on identity, illegal-action, non-finite, state/RNG/freeze, accounting or resource failures. No fourth round, unbudgeted arm, repeated final test, permission expansion or automatic ceiling increase is allowed. Closing with unused budget is valid. Prior experiments and unused old reserves stay separate.
+
+Use `runs/c-continuous/<cycle-id>/` with diagnostics, midpoint, rounds/01–03, nomination and confirmation namespaces. Publish accessible small per-seed/curve/selection tables beside hashes, exact plan/code identities, lineage and cost ledgers, and a status update after each stage. Recover the evidence from `/mnt/data/zhaofeng/projects/workspace/spire-advisor-combat-macro-policy/`; hashes and inaccessible paths alone are not independent reproduction.
+
+**Execute next when this cycle is launched:** register the bounded cycle and panel exclusions; recover old/new parent outcomes and all six 500k checkpoints; complete D0 then D1. Implement and verify the new protocol concurrently. Start round 1 only after D0 exit, common-parent registration, targeted validation and compute reservation checks. Proceed through at most three rounds, one common nomination and one optional final confirmation; publish a complete closeout. This commit provides the plan only.
