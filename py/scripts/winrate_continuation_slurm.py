@@ -62,7 +62,18 @@ def submit(root: Path, plan: dict, project: Path, stage: str, item: str, minutes
         f"--output={stdout}", f"--error={stderr}",
     )
     if stage == "train":
-        args = ("--signal=B:USR1@120", str(trainer / "py/scripts/winrate_continuation.sbatch"),
+        launcher = trainer / "py/scripts/winrate_continuation.sbatch"
+        if "launcher_amendment" in fields:
+            amendment_path = Path(fields["launcher_amendment"]["path"])
+            if digest(amendment_path) != fields["launcher_amendment"]["sha256"]:
+                raise ValueError("Continuation launcher amendment changed")
+            amendment = read(amendment_path)
+            launcher = Path(amendment["wrapper"]["path"])
+            if (amendment["protocol_sha256"] != digest(root / "protocol.json")
+                    or digest(launcher) != amendment["wrapper"]["sha256"]):
+                raise ValueError("Continuation launcher is outside the frozen amendment")
+        fields["launcher_sha256"] = digest(launcher)
+        args = ("--signal=B:USR1@120", str(launcher),
                 str(root), str(project), sys.executable, str(trainer), digest(manifest), stage, item)
     elif stage == "replay-repair":
         amendment_path = root / "replay-amendment/manifest.json"
@@ -162,6 +173,8 @@ def advance(root: Path, project: Path, dry_run: bool) -> bool:
     warnings = {}
     trained = set()
     diagnostics, candidates = [], []
+    launcher_repair_path = root / "train-launcher-amendment/manifest.json"
+    launcher_repair = read(launcher_repair_path) if launcher_repair_path.exists() else {}
     amendment_path = root / "replay-amendment/manifest.json"
     if amendment_path.exists():
         amendment = read(amendment_path)
@@ -185,7 +198,15 @@ def advance(root: Path, project: Path, dry_run: bool) -> bool:
             if endpoint.exists() and stat == "COMPLETED":
                 trained.add(name)
             elif stat in TERMINAL:
-                warnings[name] = {"state": stat, "job": allocation["job"]}
+                if (stat == "FAILED" and allocation["job"] == launcher_repair.get("zero_decision_jobs", {}).get(name)
+                        and not (root / f"train/{name}/train_state.json").exists()
+                        and not (root / f"train/{name}/ckpt/latest.pt").exists()):
+                    candidates.append(("train", name, run["wall_minutes"], {
+                        "replay": readiness[run["suite"]], "suite": run["suite"], "prior_job": allocation["job"],
+                        "launcher_amendment": reference(launcher_repair_path),
+                    }))
+                else:
+                    warnings[name] = {"state": stat, "job": allocation["job"]}
         elif run["suite"] in readiness:
             candidates.append(("train", name, run["wall_minutes"],
                                {"replay": readiness[run["suite"]], "suite": run["suite"]}))
