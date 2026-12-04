@@ -124,6 +124,7 @@ class PPOConfig:
     floors_scale: float = 50.0
     # optimiser
     lr: float = 3e-4
+    combat_expert_lr_mult: float = 1.0  # RoutedSpireNet only; scales every combat AdamW group
     lr_schedule: Literal["constant", "linear", "cosine"] = "constant"
     warmup_updates: int = 0
     total_updates: int = 0  # horizon of the linear / cosine decay
@@ -197,6 +198,8 @@ class PPOConfig:
     class_deck_mech_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.combat_expert_lr_mult) or self.combat_expert_lr_mult <= 0:
+            raise ValueError("combat_expert_lr_mult must be finite and positive")
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
             "kl_lr_target must be finite and positive"
         parse_advice(self.advice)  # unknown kinds / habits / bad numbers fail here, names at the vocab (Advisor)
@@ -282,6 +285,8 @@ class PPOConfig:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if self.combat_expert_lr_mult == 1.0:
+            del d["combat_expert_lr_mult"]
         if self.critic is None:  # a learner without the critic has the config of tree p4
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
@@ -865,6 +870,8 @@ class Learner:
         # the critic tower (notes/critic/contract.md 4.3): its own AdamW groups (lr ppo.critic.lr, constant, no KL
         # brake), its own gradient clip; the trunk's groups are those of a network without the tower
         self.critic_cfg = cfg.critic
+        if cfg.combat_expert_lr_mult != 1.0 and not isinstance(model, RoutedSpireNet):
+            raise ValueError("combat_expert_lr_mult requires independent combat and macro experts")
         if isinstance(model, RoutedSpireNet):
             if fast or graphs or compile_model or replica_device or cfg.critic is not None or cfg.exit_coef > 0:
                 raise ValueError("combat/macro experts require eager PPO without replicas, a privileged critic or ExIt")
@@ -903,9 +910,10 @@ class Learner:
             )
         if not isinstance(model, RoutedSpireNet):
             self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
+        self._configure_expert_lr()
         for g in self.opt.param_groups:
             if not g.get("critic"):
-                g["lr"] = float(cfg.lr * g.get("lr_mult", 1.0))
+                g["lr"] = self._group_lr(cfg.lr, g)
         self.autocast = cuda and cfg.bf16
         self.rng = np.random.default_rng(cfg.seed)
         self.ret_moments = RunningMoments()
@@ -1188,7 +1196,7 @@ class Learner:
         temps = prepared.temps
         lr = lr_at(cfg, self.updates)
         for g in self.opt.param_groups:
-            g["lr"] = (lr * g.get("lr_mult", 1.0)) if not g.get("critic") else cfg.critic.lr  # type: ignore[union-attr]
+            g["lr"] = self._group_lr(lr, g) if not g.get("critic") else cfg.critic.lr  # type: ignore[union-attr]
         if cfg.normalize_returns:
             self.ret_moments.update(rb.returns.astype(np.float64))
         kept_rows, conf = self._kept_rows(rb)
@@ -1881,6 +1889,19 @@ class Learner:
         stop = st.should_stop() if pipeline else float(mb_kl) / n_pol > cfg.target_kl
         return 1 if stop else None
 
+    def _configure_expert_lr(self) -> None:
+        if isinstance(self.opt, ExpertOptimizers):
+            for name, optimizer in self.opt.by_expert.items():
+                for group in optimizer.param_groups:
+                    if name == "combat" and self.cfg.combat_expert_lr_mult != 1.0:
+                        group["expert_lr_mult"] = self.cfg.combat_expert_lr_mult
+                    else:
+                        group.pop("expert_lr_mult", None)
+
+    @staticmethod
+    def _group_lr(lr: float, group: dict[str, Any]) -> float:
+        return lr * group.get("lr_mult", 1.0) * group.get("expert_lr_mult", 1.0)
+
     def _minibatch_lr(self, kl: Tensor, acc: "_Accum") -> None:
         """Set this step's Adam learning rate from KL already measured by its forward pass.
 
@@ -1901,7 +1922,7 @@ class Learner:
         scale = torch.where(torch.isnan(kl), acc.lr_scale_min, scale)
         for group in self.opt.param_groups:
             if not group.get("critic"):  # the tower is not braked (notes/critic/contract.md 4.3)
-                group["lr"] = scale * (lr_at(self.cfg, self.updates) * group.get("lr_mult", 1.0))
+                group["lr"] = scale * self._group_lr(lr_at(self.cfg, self.updates), group)
         acc.lr_scale_sum += scale
         acc.lr_scale_min.copy_(scale)
         acc.lr_scale_n += 1
@@ -2984,6 +3005,7 @@ class Learner:
                 "param_groups": [{**g, "fused": cuda_opt} for g in optimizer_state["param_groups"]],
             }
         self.opt.load_state_dict(optimizer_state)
+        self._configure_expert_lr()
         c = ck["counters"]
         self.version, self.updates, self.samples_seen = int(c["version"]), int(c["updates"]), int(c["samples_seen"])
         self._updates_offset = self.updates - self.version
@@ -3000,7 +3022,7 @@ class Learner:
             if g.get("class_deck_mech"):
                 g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
             if not g.get("critic"):
-                g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
+                g["lr"] = self._group_lr(resumed_lr, g)
         if self.cfg.plans.hold_on:
             pc = c.get("plans")
             if isinstance(pc, Mapping):

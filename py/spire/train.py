@@ -426,6 +426,8 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
     raw = tomllib.loads(p.read_text(encoding="utf-8")) if p.suffix == ".toml" else json.loads(p.read_text("utf-8"))
     raw.update({k: v for k, v in overrides.items() if v is not None})
     cfg = build(TrainConfig, raw)
+    if cfg.ppo.combat_expert_lr_mult != 1.0 and not cfg.combat_macro_experts:
+        raise ValueError("ppo.combat_expert_lr_mult requires combat_macro_experts")
     check_forecast_flags(cfg)
     check_practice(cfg)
     check_constructed(cfg)
@@ -770,6 +772,8 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
+    if cfg.ppo.combat_expert_lr_mult == 1.0:
+        del d["ppo"]["combat_expert_lr_mult"]
     if not cfg.learner.mode_diagnostics:
         del d["learner"]["mode_diagnostics"]
     if not cfg.initialize_ema:

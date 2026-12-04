@@ -4,10 +4,11 @@ import copy
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from spire.actor import TorchPolicy
-from spire.learner import Learner
+from spire.learner import Learner, PPOConfig, _Accum
 from spire.model import ModelConfig, SpireNet
 from spire.proto import parse_frame
 from spire.rollout import GAEConfig, SegmentEnd, gae
@@ -81,6 +82,26 @@ def test_expert_optimizer_and_ema_are_independent(vocab: Vocab, tmp_path: Path) 
     torch.testing.assert_close(fresh.ema.state_dict(), learner.ema.state_dict())
     torch.testing.assert_close(fresh.opt.state_dict(), learner.opt.state_dict())
     assert fresh.expert_ema_steps == learner.expert_ema_steps
+
+
+def test_combat_learning_rate_scale_survives_checkpoint_and_kl_guard(vocab: Vocab, tmp_path: Path) -> None:
+    tok = Tokenizer(vocab)
+    cfg = PPOConfig(lr=0.004, combat_expert_lr_mult=0.5, kl_lr_target=0.004)
+    with pytest.raises(ValueError, match="independent combat and macro experts"):
+        Learner(make_model(tok), tok, cfg=cfg, device="cpu", fast=False)
+    pair = RoutedSpireNet(make_model(tok), make_model(tok))
+    learner = Learner(pair, tok, cfg=cfg, device="cpu", fast=False)
+    for expert, expected in (("combat", 0.002), ("macro", 0.004)):
+        assert all(g["lr"] == expected for g in learner.opt.by_expert[expert].param_groups)
+    learner._minibatch_lr(torch.tensor(0.008), _Accum(learner.device))
+    for expert, expected in (("combat", 0.001), ("macro", 0.002)):
+        assert all(float(g["lr"]) == pytest.approx(expected) for g in learner.opt.by_expert[expert].param_groups)
+    checkpoint = tmp_path / "combat-learning-rate.pt"
+    learner.save(checkpoint)
+    fresh = Learner(RoutedSpireNet(make_model(tok), make_model(tok)), tok, cfg=cfg, device="cpu", fast=False)
+    fresh.load(checkpoint)
+    for expert, expected in (("combat", 0.002), ("macro", 0.004)):
+        assert all(g["lr"] == expected for g in fresh.opt.by_expert[expert].param_groups)
 
 
 def test_shared_head_parity_and_routing(vocab: Vocab, gen: FrameGen) -> None:

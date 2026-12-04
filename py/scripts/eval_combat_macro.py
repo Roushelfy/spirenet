@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import hashlib
 from pathlib import Path
 
 import torch
@@ -13,10 +14,20 @@ from spire.host import real_host_spec
 from spire.train import HostSection, make_hosts
 
 
+def verify_digest(path: Path, expected: str | None) -> str:
+    with path.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected is not None and actual != expected:
+        raise ValueError(f"{path} differs from its registered SHA-256")
+    return actual
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--panel", type=Path, required=True)
     ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--checkpoint-sha256")
+    ap.add_argument("--panel-sha256")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--stop", type=int)
@@ -25,6 +36,8 @@ def main() -> None:
     ap.add_argument("--time-limit", type=float, default=3600)
     args = ap.parse_args()
 
+    checkpoint_digest = verify_digest(args.checkpoint, args.checkpoint_sha256)
+    panel_digest = verify_digest(args.panel, args.panel_sha256)
     torch.set_num_threads(2)
     device = torch.device(args.device)
     if device.type == "cuda":
@@ -52,7 +65,13 @@ def main() -> None:
     try:
         result, path = evaluate(panel, policy, tok, hosts, tag="result", out_dir=args.out, reset_flags=flags,
                                 policy_info={"checkpoint": str(args.checkpoint), "version": version,
-                                             "weights": "ema", "device": args.device, "reset_flags": flags},
+                                             "checkpoint_sha256": checkpoint_digest,
+                                             "panel_sha256": panel_digest,
+                                             "range": [args.start, args.start+len(expected)],
+                                             "weights": "ema", "device": args.device, "reset_flags": flags,
+                                             "inference": "greedy_eager", "hosts": min(args.envs, len(expected)),
+                                             "vocab_hash": extra["vocab_hash"], "catalog_hash": extra["catalog_hash"],
+                                             "max_episode_decisions": 30000, "round_budget_s": args.time_limit},
                                 max_batch=args.envs, max_episode_decisions=30000, round_budget_s=args.time_limit)
     finally:
         policy.close()
