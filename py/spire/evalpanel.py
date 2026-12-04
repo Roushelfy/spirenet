@@ -50,6 +50,7 @@ from .actor import (
 from .host import Host, real_host_spec
 from .metrics import EpisodeRecord, JsonlWriter, canonical_lineup, lineup_key, read_jsonl, wilson_interval, wilson_lower
 from .model import ModelConfig, SpireNet
+from .specialists import RoutedSpireNet, SharedHeadSpireNet
 from .tactical_mech import require_localization_tables
 from .proto import Frame
 from .schema import ResetFlag, reset_flags_for
@@ -290,7 +291,7 @@ def load_catalog(src: str, vocab: Vocab) -> Catalog | None:
 
 def load_policy_net(checkpoint: str | Path, *, device: str = "cuda", weights: Literal["ema", "online"] = "ema",
                     vocab_path: str | Path | None = None, catalog_path: str | Path | None = None
-                    ) -> tuple[SpireNet, Tokenizer, int, dict[str, Any]]:
+                    ) -> tuple[SpireNet | RoutedSpireNet, Tokenizer, int, dict[str, Any]]:
     """Rebuild the network of a training checkpoint (``Learner.save`` with the train ``extra``)."""
     ck = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
     extra = ck.get("extra")
@@ -313,7 +314,12 @@ def load_policy_net(checkpoint: str | Path, *, device: str = "cuda", weights: Li
     model_config = build(ModelConfig, extra["model_config"])
     if (model_config.tactical_mech or model_config.class_deck_mech) and catalog is not None:
         require_localization_tables()
-    net = SpireNet(tok.layout, model_config, catalog)
+    if extra.get("shared_action_heads", False):
+        net = SharedHeadSpireNet(tok.layout, model_config, catalog)
+    else:
+        net = SpireNet(tok.layout, model_config, catalog)
+        if extra.get("combat_macro_experts", False):
+            net = RoutedSpireNet(net, SpireNet(tok.layout, model_config, catalog))
     net.load_state_dict(ck["ema" if weights == "ema" else "model"])
     return net.to(torch.device(device)).eval(), tok, int(ck["counters"]["version"]), extra
 

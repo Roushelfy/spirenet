@@ -96,7 +96,8 @@ from .random_ban import RandomBanConfig, merge_random_ban_reports
 from .replica import normalize_replica_devices
 from .rewards import RewardConfig, RoomIds
 from .rollout import RolloutConfig, RolloutStore, Segment, SegmentRing, SiblingBarrier
-from .schema import RESET_FLAGS_DEFAULT, Kind, ResetFlag
+from .schema import RESET_FLAGS_DEFAULT, Kind, ResetFlag, reset_flags_for
+from .specialists import RoutedSpireNet, SharedHeadSpireNet
 from .synth import FakeHostConfig
 from .sysutil import apply_placement, cuda_blocking_sync, gc_policy, set_gpu_priority
 from .tokenize import Tokenizer, TokenizerConfig
@@ -199,6 +200,7 @@ class ActorSection:
     device: str = "cuda"
     devices: tuple[str, ...] = ()  # per-actor devices: actor slot k uses devices[k % len]; () = ``device`` for all
     use_graphs: bool = True
+    eager_async: bool = False  # copy eager results into pinned host memory without blocking the actor
     temperature: float = 1.0
     max_batch: int = 128
     max_wait_ms: float = 1.0
@@ -314,6 +316,11 @@ class TrainConfig:
     seed: int = 0
     duration_s: float | None = None
     max_updates: int | None = None
+    max_env_decisions: int | None = None  # cumulative actor decisions across restarts, including discarded rollouts
+    exclude_seed_panels: tuple[str, ...] = ()
+    initialize_ema: str = ""  # fresh run: copy released EMA into online weights and EMA, with fresh optimizer state
+    combat_macro_experts: bool = False
+    shared_action_heads: bool = False
     vocab: str = "synthetic"  # "synthetic", "host" (real-host launch spec) or a vocab.json path
     catalog: str = "synthetic"  # "synthetic", "host", "none" or a catalog.json path
     tokenizer: TokenizerConfig = field(default_factory=TokenizerConfig)
@@ -762,6 +769,16 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
+    if not cfg.initialize_ema:
+        del d["initialize_ema"]
+    if not cfg.combat_macro_experts:
+        del d["combat_macro_experts"]
+    if not cfg.shared_action_heads:
+        del d["shared_action_heads"]
+    if cfg.max_env_decisions is None:
+        del d["max_env_decisions"]
+    if not cfg.exclude_seed_panels:
+        del d["exclude_seed_panels"]
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
         del d["practice"]
     else:
@@ -1009,8 +1026,49 @@ def load_vocab(cfg: TrainConfig) -> tuple[Vocab, Catalog | None]:
     return vocab, Catalog.load(spec.catalog if spec is not None and cfg.catalog == "host" else cfg.catalog, vocab)
 
 
-def build_net(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None) -> SpireNet:
-    return SpireNet(tok.layout, cfg.model.config(), catalog)
+def build_net(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None) -> SpireNet | RoutedSpireNet:
+    if cfg.shared_action_heads:
+        if cfg.combat_macro_experts:
+            raise ValueError("select one combat/macro architecture per run")
+        return SharedHeadSpireNet(tok.layout, cfg.model.config(), catalog)
+    net = SpireNet(tok.layout, cfg.model.config(), catalog)
+    if cfg.combat_macro_experts:
+        return RoutedSpireNet(net, SpireNet(tok.layout, cfg.model.config(), catalog))
+    return net
+
+
+def initialize_from_ema(learner: Learner, cfg: TrainConfig, vocab: Vocab, catalog: Catalog | None) -> None:
+    path = Path(cfg.initialize_ema)
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    extra = saved["extra"]
+    if (extra["vocab_hash"], extra["catalog_hash"]) != (vocab.hash, 0 if catalog is None else catalog.hash):
+        raise ValueError(f"{path}: incompatible vocabulary or catalog")
+    if build(ModelConfig, extra["model_config"]) != cfg.model.config():
+        raise ValueError(f"{path}: incompatible model configuration")
+    saved_tokenizer = build(TokenizerConfig, extra["tokenizer"])
+    if dataclasses.replace(saved_tokenizer, removal_ratings=cfg.tokenizer.removal_ratings) != cfg.tokenizer:
+        raise ValueError(f"{path}: incompatible tokenizer configuration")
+    tok = cfg.tokenizer
+    flags = extra.get("actor_reset_flags", reset_flags_for(
+        tok.forecast, calc=tok.calc, map_in_combat=tok.route_summary,
+        known_draw_positions=tok.known_draw_positions, structured_obs=tok.structured_obs,
+        public_inputs_v2=tok.public_inputs_v2,
+    ))
+    if flags != cfg.actor.reset_flags:
+        raise ValueError(f"{path}: RESET flags {flags} differ from {cfg.actor.reset_flags}")
+    for target in (learner.model, learner.ema):
+        if isinstance(target, (RoutedSpireNet, SharedHeadSpireNet)):
+            target.load_initial_ema(saved["ema"])
+        else:
+            target.load_state_dict(saved["ema"], strict=True)
+    counters = saved["counters"]
+    update = int(counters["updates"])
+    shaping_start = counters.get("shaping", {}).get("start_update")
+    if shaping_start is not None and cfg.ppo.shaping_fade_updates > 0:
+        learner.shaping_start_update = int(shaping_start) - update
+    free_start = counters.get("rules", {}).get("free_first_update")
+    if free_start is not None and cfg.tokenizer.rules_mode == "free":
+        learner.rules_free_first = int(free_start) - update
 
 
 def resolved_vocab_paths(cfg: TrainConfig) -> tuple[str, str]:
@@ -1041,6 +1099,10 @@ def checkpoint_extra(cfg: TrainConfig, vocab: Vocab, catalog: Catalog | None) ->
                            "catalog_hash": 0 if catalog is None else catalog.hash, "run": cfg.run_name}
     if cfg.actor.reset_flags is not None:
         out["actor_reset_flags"] = int(cfg.actor.reset_flags) & ~int(ResetFlag.HIDDEN)
+    if cfg.combat_macro_experts:
+        out["combat_macro_experts"] = True
+    if cfg.shared_action_heads:
+        out["shared_action_heads"] = True
     return out
 
 
@@ -1100,12 +1162,18 @@ def make_hosts(sec: HostSection, n: int, *, seed: int, log_dir: Path, name: str,
 def eval_panel_seeds(cfg: TrainConfig) -> frozenset[str]:
     """Seeds of the periodic-evaluation panel when it lives outside ``eval/panels`` (a path in ``eval.panel``)."""
     ev = cfg.eval
-    if not ev.enabled or not ev.panel.endswith(".json") or not Path(ev.panel).exists():
-        return frozenset()
-    try:
-        return frozenset(json.loads(Path(ev.panel).read_text(encoding="utf-8")).get("seeds", []))
-    except (OSError, json.JSONDecodeError):
-        return frozenset()
+    excluded = set()
+    for path in cfg.exclude_seed_panels:
+        seeds = json.loads(Path(path).read_text(encoding="utf-8"))["seeds"]
+        if not isinstance(seeds, list) or not seeds or not all(isinstance(s, str) and s for s in seeds):
+            raise ValueError(f"{path}: expected a nonempty list of evaluation seeds")
+        excluded.update(seeds)
+    if ev.enabled and ev.panel.endswith(".json") and Path(ev.panel).exists():
+        try:
+            excluded.update(json.loads(Path(ev.panel).read_text(encoding="utf-8")).get("seeds", []))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return frozenset(excluded)
 
 
 def panel_seeds(directory: Path = PANEL_DIR) -> frozenset[str]:
@@ -1207,17 +1275,18 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
         net = build_net(cfg, tok, catalog).to(device)
     return TorchPolicy(net, tok, mode="sample", temperature=a.temperature, use_graphs=a.use_graphs,
                        weights=FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
+                       route_min_group=a.min_group, route_max_batch=a.max_batch,
                        seed=(cfg.seed << 16) + (slot << 8) + incarnation,
                        high_priority=cfg.topology == "threads", exploration_by_kind=cfg.ppo.exploration_by_kind,
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
-                       frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
+                       frozen=frozen, eager_async=a.eager_async, combat_temperature=cfg.ppo.combat_temperature,
                        critic=cfg.ppo.critic is not None, potion_exploration=cfg.ppo.potion_exploration,
                        potion_exploration_rooms=cfg.ppo.potion_exploration_rooms)
 
 
 def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tuple[RingSpec, Conn] | SegmentRing,
-               msg_q: Any, stop: Any, beat: Any, backlog: Any = None) -> None:
+               msg_q: Any, stop: Any, beat: Any, backlog: Any = None, decision_budget: int | None = None) -> None:
     """One actor: E hosts, GPU inference, rollout recording -> learner (shm ring or shared ring)."""
     cfg = build(TrainConfig, cfg_d)
     check_practice(cfg)
@@ -1401,7 +1470,13 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                     return True
             return stop.is_set()
 
-        actor.run(should_stop)
+        counters = actor.run(should_stop, max_decisions=decision_budget)
+        if decision_budget is not None:
+            if counters.decisions == decision_budget:
+                assert isinstance(channel, SegmentRing)
+                channel.finish_input()
+            elif not stop.is_set():
+                raise RuntimeError("actor stopped before reaching its environment decision budget")
     finally:
         policy.close()
         for h in hosts:
@@ -1470,7 +1545,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     if ppo.exit_coef > 0.0 and ppo.exit_dir and not Path(ppo.exit_dir).is_absolute():
         ppo = dataclasses.replace(ppo, exit_dir=str(run_dir / ppo.exit_dir))
     net = build_net(cfg, tok, catalog)
-    net.bag_atomic = ls.bag_atomic
+    for expert in net.experts.values() if isinstance(net, RoutedSpireNet) else (net,):
+        expert.bag_atomic = ls.bag_atomic
     if ls.compile:
         import torch._dynamo as dynamo
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
@@ -1546,6 +1622,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         assert [getattr(saved_tok, k) for k in INPUTS2_KEYS] == [getattr(want, k) for k in INPUTS2_KEYS], \
             f"{src}: tokenizer {INPUTS2_KEYS} {[getattr(saved_tok, k) for k in INPUTS2_KEYS]} != the run's " \
             f"{[getattr(want, k) for k in INPUTS2_KEYS]}" + ("" if cfg.migrate_inputs2 else " (--migrate-inputs2?)")
+    elif cfg.initialize_ema:
+        initialize_from_ema(learner, cfg, vocab, catalog)
     extra = checkpoint_extra(cfg, vocab, catalog)
     state.update(learner=learner, ckpt=str(ckpt), extra=extra)
     if os.environ.get("SPIRE_TEST_LEARNER_FAIL_AT"):  # tests: make the learner die after N updates
@@ -1590,6 +1668,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         prof = cProfile.Profile()
         prof.enable()
     pipe: Preparer | None = None
+    exhausted_budget = False
     try:
         if ls.pipeline_prepare:
             prep_fail_at = int(os.environ.get("SPIRE_TEST_PREPARE_FAIL_AT", "-1"))  # tests: the preparer dies
@@ -1606,6 +1685,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                     backlog.value = seg_ring.n_samples
                 if segs is None:
                     continue
+                if not segs:
+                    exhausted_budget = True
+                    break
                 if learner.updates == fail_at:
                     raise RuntimeError(f"injected learner failure at update {fail_at} (SPIRE_TEST_LEARNER_FAIL_AT)")
                 m = learner.update(segs)
@@ -1646,6 +1728,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                 break
         if pipe is None:
             save("final")
+            if exhausted_budget:
+                msg_q.put(("learner_done", 0, {"updates": learner.updates, "reason": "max_env_decisions"}))
         else:  # the preparer ends first; a batch it prepared (or was preparing) is dropped and counted
             dropped, pipe = pipe.close(), None
             save("final", pipeline=True, pipeline_dropped_samples=dropped)
@@ -1854,6 +1938,7 @@ class Aggregator:
         self._t_emit = time.monotonic()
         self.last_learner: dict[str, Any] = {}
         self.learner_done = False
+        self.learner_done_reason = "max_updates"
         self.learner_error: dict[str, Any] | None = None
         self.sampling: dict[str, Any] = {}
         self.last_eval: dict[str, Any] = {}
@@ -1925,6 +2010,7 @@ class Aggregator:
             self.write_state()
         elif kind == "learner_done":
             self.learner_done = True
+            self.learner_done_reason = payload.get("reason", "max_updates")
         elif kind == "learner_ready":
             self.metrics.emit("event", what="learner_ready", **payload)
         elif kind == "learner_error":
@@ -2217,6 +2303,8 @@ class Aggregator:
             weight_load_ms_total=sum(r.get("weight_load_ms", 0.0) for r in _latest_per_slot(reps)),
             actor_cuda_mem_mb=max((r.get("cuda_mem_mb", 0.0) for r in reps), default=None),
             actor_pids=sorted({r["pid"] for r in reps if r.get("pid")}),
+            **({"route_graphs": [r["route_graphs"] for r in _latest_per_slot(reps) if "route_graphs" in r]}
+               if any("route_graphs" in r for r in reps) else {}),
             **({"actor_gc": actor_gc_fields(reps)} if any("gc" in r for r in reps) else {}),
             counts={k: t[k] for k in (*FAILURES, *self.COUNTERS, "actor_restarts", "actor_lost_episodes")},
             rollout=roll, outcomes=self.outcomes.summary(),
@@ -2308,7 +2396,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "explained_variance", "explained_variance_by_kind", "grad_norm", "nonfinite_skipped", "illegal_chosen",
             "lr", "samples", "version", "updates", "samples_seen", "staleness_mean", "staleness_max",
             "segment_staleness_hist", "return_mean", "value_mean", "reward_mean", "adv_std", "frac_single_action",
-            "sample_counts_by_kind", "sample_share_by_kind",
+            "sample_counts_by_kind", "sample_share_by_kind", "mode_samples",
             "time_prep", "time_train", "samples_per_s", "wait_s", "ring", "ring_samples", "transfer", "cuda_mem_mb",
             "early_stop", "epochs_done", "lag_s", "fast_path", "stepper", "advice", "taste", "calc_gate", "ahead_gate",
             "kickstart",
@@ -2318,7 +2406,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "conf_exempt_kept", "conf_policy_only", "conf_pol_kept",
             "conf_unbiased_mode", "conf_ipw_weight_mean",
             "potion_explore_frames", "potion_explore_uses", "potion_explore_share",
-            "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale",
+            "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale", "experts",
             "exit_loss", "exit_buffer_n", "exit_ingested", "exit_evicted", "exit_corrupt_skipped",
             "exit_target_prob_mean", "exit_top1_acc", "exit_step_kl", "exit_grad_norm", "exit_lr_scale",
             "exit_step_ms", "exit_live_n", "exit_legacy_n", "exit_live_share", "exit_live_top1_acc",
@@ -2485,7 +2573,7 @@ class Supervisor:
             if cfg.duration_s is not None and time.monotonic() - t_start >= cfg.duration_s:
                 self.stop_reason = "duration"
             elif self.agg.learner_done:
-                self.stop_reason = "max_updates"
+                self.stop_reason = self.agg.learner_done_reason
             elif (self.run_dir / "STOP").exists():
                 self.stop_reason = "stop_file"
         return bool(self.stop_reason)
@@ -2635,8 +2723,12 @@ class Supervisor:
         learner = threading.Thread(target=guarded, args=(learner_main, cfg_d, ring, msg_q, stop, self.resume, backlog,
                                                          lbeat), name="learner", daemon=True)
         learner.start()
-        actors = [threading.Thread(target=guarded, args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog),
-                                   name=f"actor{i}", daemon=True) for i in range(cfg.actor.actors)]
+        decision_budget = (None if cfg.max_env_decisions is None else
+                           max(0, cfg.max_env_decisions - int(self.agg.totals["decisions"])))
+        actors = [threading.Thread(target=guarded,
+                                   args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog, decision_budget),
+                                   name=f"actor{i}", daemon=True)
+                  for i in range(cfg.actor.actors)]
         for a in actors:
             a.start()
         t_start = time.monotonic()
@@ -2778,8 +2870,20 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --migrate-seat-symmetry: discard all Adam moments and steps")
     ap.add_argument("--duration", type=float, default=None, help="override duration_s")
     ap.add_argument("--max-updates", type=int, default=None, help="override max_updates")
+    ap.add_argument("--max-env-decisions", type=int, default=None, help="override max_env_decisions")
     a = ap.parse_args(argv)
-    cfg = load_config(a.config, duration_s=a.duration, max_updates=a.max_updates)
+    cfg = load_config(a.config, duration_s=a.duration, max_updates=a.max_updates, max_env_decisions=a.max_env_decisions)
+    if cfg.max_env_decisions is not None and (
+        cfg.max_env_decisions <= 0 or cfg.topology != "threads" or cfg.actor.actors != 1
+        or cfg.learner.pipeline_prepare or cfg.max_updates is not None
+    ):
+        ap.error("max_env_decisions needs a positive budget, one threaded actor, no pipelining and no max_updates")
+    if cfg.combat_macro_experts:
+        if ((cfg.actor.compile and not cfg.actor.use_graphs)
+                or cfg.learner.fast or cfg.learner.cuda_graphs or cfg.learner.compile
+                or cfg.learner.pipeline_prepare or cfg.learner.replica_device or cfg.ppo.critic is not None
+                or cfg.model.config().critic is not None or cfg.ppo.kickstart.on or cfg.ppo.exit_coef > 0):
+            ap.error("combat_macro_experts requires eager public learner updates with no replicas, critic, teacher or ExIt")
     if a.migrate_public_history:
         if not a.resume or not cfg.tokenizer.public_history:
             ap.error("--migrate-public-history needs --resume and tokenizer.public_history=true")

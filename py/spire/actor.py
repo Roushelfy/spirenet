@@ -124,6 +124,7 @@ from .critic import crit_width, empty_crit, side_batch, truncated
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
 from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
+from .specialists import RoutedSpireNet
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
 from .rewards import Facts, frame_facts
@@ -555,6 +556,14 @@ class _Launched:
     pot_mask: np.ndarray | None = None  # (n, A) bool Verb.USE_POTION action mask
 
 
+@dataclass
+class _RoutedLaunch:
+    """Readback for expert batches, in the caller's original decision order."""
+
+    pieces: list[tuple[np.ndarray, TorchPolicy, _Launched]]
+    merged: _Launched
+
+
 _N_VC = 3  # the critic tower's outputs per row, after logits | value (notes/critic/contract.md 3)
 
 
@@ -584,12 +593,13 @@ class TorchPolicy:
 
     needs_samples = True
 
-    def __init__(self, net: SpireNet, tokenizer: Tokenizer, *, mode: Literal["sample", "greedy"] = "sample",
+    def __init__(self, net: SpireNet | RoutedSpireNet, tokenizer: Tokenizer, *, mode: Literal["sample", "greedy"] = "sample",
                  temperature: float = 1.0, use_graphs: bool = True, weights: WeightSource | None = None,
                  poll_interval: float = 0.5, seed: int = 0, version: int = 0, high_priority: bool = False,
-                 max_graphs: int = 64, exploration_by_kind: tuple[tuple[int, float], ...] = (),
+                 max_graphs: int = 64, route_min_group: int = 16, route_max_batch: int = 128,
+                 exploration_by_kind: tuple[tuple[int, float], ...] = (),
                  exploration_choice_uniform: bool = False, exclude_discard_potion_uniform: bool = False,
-                 compile_model: bool = False, frozen: bool = False,
+                 compile_model: bool = False, frozen: bool = False, eager_async: bool = False,
                  combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
                  potion_exploration: float = 0.0,
                  potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS) -> None:
@@ -597,11 +607,12 @@ class TorchPolicy:
         CRIT rows and runs ``SpireNet.forward_critic``; the readback row is logits | value | vc[3] and
         :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2)."""
         assert not frozen or isinstance(weights, FileWeightSource), "a frozen policy reads versions from weight files"
-        assert not critic or (net.critic is not None and not frozen), \
+        tower = net.critic if isinstance(net, SpireNet) else None
+        assert not critic or (tower is not None and not frozen), \
             "a critic policy: a network with model.critic, not the kickstart teacher"
         self.critic = critic
         self.include_pwin = include_pwin
-        self.draw_k = net.critic.cfg.draw_k if critic and net.critic is not None else 0
+        self.draw_k = tower.cfg.draw_k if critic and tower is not None else 0
         self.random_ban_input = bool(getattr(getattr(net, "config", None), "random_ban_input", False))
         self._n_out = 1 + (_N_VC if critic else 0) + (1 if include_pwin else 0)  # columns after logits: value (| vc) (| pwin)
         self.frozen = frozen
@@ -629,9 +640,13 @@ class TorchPolicy:
                 resolve_room_ids(tokenizer.vocab, self.potion_exploration_rooms)
             self._potion_room_ids = None
         self.net = net.eval()
+        self.routes_samples = isinstance(net, RoutedSpireNet)
+        if self.routes_samples and (critic or (compile_model and not use_graphs)):
+            raise ValueError("combat/macro inference requires a public policy and graphs when compiled")
         self.tok = tokenizer
         self.device = next(net.parameters()).device
         self.cuda = self.device.type == "cuda"
+        self.eager_async = eager_async and self.cuda
         self.mode, self.temperature = mode, float(temperature)
         self._exploration = exploration_table(exploration_by_kind) if exploration_by_kind else None
         self._choice_uniform = exploration_choice_uniform
@@ -643,11 +658,21 @@ class TorchPolicy:
         # compile_model: the graphs replay a torch.compile'd forward (dynamic shapes; GraphRunner warms up eagerly
         # before every capture, so compilation never happens inside one). Weights still load into ``net``. A critic
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
-        fwd = torch.compile(net, dynamic=True).eval() if compile_model and not critic else net
+        fwd = torch.compile(net, dynamic=True).eval() if compile_model and not critic and not self.routes_samples else net
         critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and critic else None
         self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, critic=critic,  # type: ignore[arg-type]
                                    critic_forward=critic_fwd, include_pwin=include_pwin)
-                       if use_graphs and self.cuda else None)
+                       if use_graphs and self.cuda and not self.routes_samples else None)
+        self.expert_graphs: dict[bool, TorchPolicy] = {}
+        if use_graphs and self.cuda and isinstance(net, RoutedSpireNet):
+            self.expert_graphs = {
+                combat: TorchPolicy(net.experts[name], tokenizer, use_graphs=True, max_graphs=max_graphs,
+                                    compile_model=compile_model, include_pwin=include_pwin)
+                for combat, name in ((True, "combat"), (False, "macro"))
+            }
+        self.route_min_group, self.route_max_batch = route_min_group, route_max_batch
+        self._route_batches = {True: 0, False: 0}
+        self._route_rows = {True: 0, False: 0}
         self._caps: dict[tuple[int, int], BatchShape] = {}
         self._staging: dict[BatchShape, list[dict[str, Any]]] = {}
         self.rng = np.random.default_rng(seed)
@@ -753,7 +778,7 @@ class TorchPolicy:
         return cap
 
     def launch(self, samples: Sequence[Sample], n_actions: np.ndarray, rng: np.random.Generator | None = None,
-               greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
+               greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched | _RoutedLaunch:
         if self.stream is not None:
             with torch.cuda.stream(self.stream):
                 return self._launch(samples, rng, greedy_rows, crit)
@@ -771,7 +796,7 @@ class TorchPolicy:
         return out
 
     def _launch(self, samples: Sequence[Sample], rng: np.random.Generator | None = None,
-                greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
+                greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched | _RoutedLaunch:
         t0 = time.perf_counter_ns()
         n = len(samples)
         kinds_row = np.fromiter((s.raw[0, self._kind_slot] for s in samples), np.int64, n)
@@ -784,6 +809,8 @@ class TorchPolicy:
             room_row = np.fromiter((s.raw[0, self._room_type_slot] for s in samples), np.int64, n)
             elig = potion_eligible_mask(kinds_row, in_combat_row, room_row, self._potion_room_ids)
             pot_eps = np.where(elig, np.float32(self.potion_exploration), np.float32(0.0)).astype(np.float32)
+        if self.expert_graphs:
+            return self._launch_routed(samples, in_combat_row != 0, exploration, combat, rng, greedy_rows, pot_eps, t0)
         if self.runner is not None:
             shape = self._shape(samples)
             batch = self.tok.collate(samples, shape=shape)
@@ -815,18 +842,59 @@ class TorchPolicy:
             pot_mask = sample_potion_mask(samples, self._verb_slot, shape.actions) if pot_eps is not None else None
             return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
                              greedy_rows, pot_eps, pot_mask)
-        batch = self.tok.collate(samples)
-        t1 = time.perf_counter_ns()
-        lv = self._eager(batch, self._crit_rows(crit, n, n))
+        if isinstance(self.net, RoutedSpireNet):
+            t1 = time.perf_counter_ns()
+            with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
+                out = self.net.forward_samples(self.tok, samples, self.device)
+                columns = [out["logits"].float(), out["value"].float()[:, None]]
+                if self.include_pwin:
+                    columns.append(out["pwin_logit"].float()[:, None])
+                lv = torch.cat(columns, 1)
+        else:
+            batch = self.tok.collate(samples)
+            t1 = time.perf_counter_ns()
+            lv = self._eager(batch, self._crit_rows(crit, n, n))
+        lv, event = self._eager_readback(lv)
         na_out = lv.shape[1] - self._n_out
         choices = (sample_choice_keys(samples, self._verb_slot, na_out,
                                       exclude_discard_potion=self._exclude_discard_potion)
                    if self._choice_uniform else None)
         pot_mask = sample_potion_mask(samples, self._verb_slot, na_out) if pot_eps is not None else None
-        return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
+        return _Launched(lv, event, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
                          greedy_rows, pot_eps, pot_mask)
 
-    def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
+    def _launch_routed(self, samples: Sequence[Sample], in_combat: np.ndarray, exploration: np.ndarray | None,
+                       combat: np.ndarray, rng: np.random.Generator | None, greedy_rows: np.ndarray | None,
+                       pot_eps: np.ndarray | None, t0: int) -> _RoutedLaunch:
+        # Route before collation. The per-mode groups use the actor's existing wait limit.
+        buckets = self.tok.bucket_of(np.asarray([s.n_tokens for s in samples], dtype=np.int32))
+        pieces = []
+        for mode, policy in self.expert_graphs.items():
+            rows = np.flatnonzero(in_combat == mode)
+            if not len(rows):
+                continue
+            rows = rows[np.argsort(buckets[rows], kind="stable")]
+            for lo, hi in group_ranges(buckets[rows], self.route_min_group, self.route_max_batch):
+                members = rows[lo:hi]
+                piece = policy._launch([samples[i] for i in members])
+                assert isinstance(piece, _Launched)
+                pieces.append((members, policy, piece))
+                self._route_batches[mode] += 1
+                self._route_rows[mode] += len(members)
+        align = self.tok.config.action_align
+        actions = -(-max(s.n_actions for s in samples) // align) * align
+        out = np.full((len(samples), actions + self._n_out), -np.inf, dtype=np.float32)
+        choices = (sample_choice_keys(samples, self._verb_slot, actions,
+                                      exclude_discard_potion=self._exclude_discard_potion)
+                   if self._choice_uniform else None)
+        pot_mask = sample_potion_mask(samples, self._verb_slot, actions) if pot_eps is not None else None
+        collate_ns = sum(h.collate_ns for _, _, h in pieces)
+        merged = _Launched(out, pieces[-1][2].event, None, None, collate_ns,
+                           time.perf_counter_ns() - t0 - collate_ns, exploration, choices, combat, rng,
+                           greedy_rows, pot_eps, pot_mask)
+        return _RoutedLaunch(pieces, merged)
+
+    def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> torch.Tensor:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
         (n, A + 4) logits | value | vc (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
         with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
@@ -837,15 +905,26 @@ class TorchPolicy:
                 cols.append(o["vc"].float())
             if self.include_pwin:
                 cols.append(o["pwin_logit"].float()[:, None])
-            return torch.cat(cols, 1).cpu().numpy()
+            return torch.cat(cols, 1)
+
+    def _eager_readback(self, columns: torch.Tensor) -> tuple[np.ndarray | torch.Tensor, torch.cuda.Event | None]:
+        if not self.eager_async:
+            return columns.cpu().numpy(), None
+        host = torch.empty(columns.shape, dtype=columns.dtype, device="cpu", pin_memory=True)
+        host.copy_(columns, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self.device))
+        return host, event
 
     def launch_encoded(self, enc: EncodedBatch, lo: int, hi: int, n_actions: np.ndarray,
                        rng: np.random.Generator | None = None, greedy_rows: np.ndarray | None = None,
-                       crit: np.ndarray | None = None) -> _Launched:
+                       crit: np.ndarray | None = None) -> _Launched | _RoutedLaunch:
         """:meth:`launch` for frames ``lo:hi`` of a batch-tokenized :class:`EncodedBatch`: collated
         straight into the recycled pinned staging buffers (no per-sample work, no intermediate
         tensors); the same batch tensors as ``launch(enc.samples()[lo:hi])``. ``crit``: the CRIT rows of frames
         ``lo:hi`` (a critic policy)."""
+        if self.routes_samples:
+            return self.launch(enc.samples()[lo:hi], n_actions, rng, greedy_rows, crit)
         if self.stream is not None:
             with torch.cuda.stream(self.stream):
                 return self._launch_encoded(enc, lo, hi, rng, greedy_rows, crit)
@@ -869,14 +948,14 @@ class TorchPolicy:
         if self.runner is None:
             batch = self.tok.collate_encoded(enc, lo, hi)
             t1 = time.perf_counter_ns()
-            lv = self._eager(batch, self._crit_rows(crit, n, n))
+            lv, event = self._eager_readback(self._eager(batch, self._crit_rows(crit, n, n)))
             na_out = lv.shape[1] - self._n_out
             choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, na_out,
                                           exclude_discard_potion=self._exclude_discard_potion)
                        if self._choice_uniform else None)
             pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, na_out)
                         if pot_eps is not None else None)
-            return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
+            return _Launched(lv, event, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
                              greedy_rows, pot_eps, pot_mask)
         nat = self.tok.shape_encoded(enc, lo, hi)
         shape = self._grow_shape(self.runner.pad_shape(nat))
@@ -910,14 +989,41 @@ class TorchPolicy:
         return {"_buf": buf, "_np": {k: v.numpy() for k, v in views.items()},
                 "_out": torch.empty((shape.batch, shape.actions + self._n_out), dtype=torch.float32, pin_memory=True)}
 
-    def done(self, handle: _Launched) -> bool:
-        return handle.event is None or bool(handle.event.query())
+    def route_graph_stats(self) -> dict[str, dict[str, int]]:
+        return {
+            "combat" if mode else "macro": {
+                "captures": child.runner.captures,
+                "batches": self._route_batches[mode],
+                "rows": self._route_rows[mode],
+            }
+            for mode, child in self.expert_graphs.items() if child.runner is not None
+        }
 
-    def finish(self, handle: _Launched) -> PolicyOut:
+    def done(self, handle: _Launched | _RoutedLaunch) -> bool:
+        event = (handle.merged if isinstance(handle, _RoutedLaunch) else handle).event
+        return event is None or bool(event.query())
+
+    def _release_staging(self, handle: _Launched) -> None:
+        if handle.staging is not None and handle.shape is not None:
+            free = self._staging.get(handle.shape)
+            if free is not None:
+                free.append(handle.staging)
+
+    def finish(self, handle: _Launched | _RoutedLaunch) -> PolicyOut:
         t0 = time.perf_counter_ns()
-        if handle.event is not None:
-            handle.event.synchronize()
+        merged = handle.merged if isinstance(handle, _RoutedLaunch) else handle
+        if merged.event is not None:
+            merged.event.synchronize()
         t_wait = time.perf_counter_ns() - t0
+        if isinstance(handle, _RoutedLaunch):
+            # The last piece's event fences every readback on the actor stream.
+            for rows, policy, piece in handle.pieces:
+                local = piece.out.numpy()
+                n_actions = min(local.shape[1], merged.out.shape[1]) - self._n_out
+                merged.out[rows, :n_actions] = local[:, :n_actions]
+                merged.out[rows, -self._n_out:] = local[:, -self._n_out:]
+                policy._release_staging(piece)
+        handle = merged
         out = handle.out
         lv = out.numpy() if isinstance(out, torch.Tensor) else out
         assert handle.combat is not None
@@ -936,10 +1042,7 @@ class TorchPolicy:
                         lv[:, na + 1 : vc_end].copy() if self.critic else None,
                         lv[:, vc_end].copy() if self.include_pwin else None,
                         pot_active, max_prob)
-        if handle.staging is not None and handle.shape is not None:
-            free = self._staging.get(handle.shape)
-            if free is not None:
-                free.append(handle.staging)  # its copies have run: reusable
+        self._release_staging(handle)
         return res
 
     def _sample(self, logits: np.ndarray, exploration: np.ndarray | None = None, choice_keys: np.ndarray | None = None,
@@ -1648,8 +1751,14 @@ class Actor:
                         ready_since = now
                     if len(self.inflight) < cfg.max_inflight and (
                             len(self.ready) >= cfg.max_batch or now - ready_since >= max_wait or not self._busy):
-                        self._launch()
-                        got = worked = True
+                        remaining = None
+                        if max_decisions is not None:
+                            reserved = sum(hi - lo for batch in self.inflight
+                                           for lo, hi, _ in batch.groups[batch.finished:])
+                            remaining = max_decisions - self.counters.decisions - reserved
+                        if remaining is None or remaining > 0:
+                            self._launch(remaining)
+                            got = worked = True
                 # Finish the oldest batch group by group (in launch order) as each group is done, or
                 # block when there is nothing else to do: the hosts of a finished group get their
                 # actions while the device still works on the later groups.
@@ -1895,10 +2004,10 @@ class Actor:
         return True
 
     # ------------------------------------------------------------------ decisions
-    def _launch(self) -> None:
+    def _launch(self, limit: int | None = None) -> None:
         """Launch the ready frames (:meth:`_launch_rows`). Practice children and scouts form batches of their own,
         sampled from the gym's generators: the batch of the full games is the one they would form without them."""
-        ready, self.ready = self.ready, []
+        ready, self.ready = self.ready[:limit], self.ready[limit:] if limit is not None else []
         gym = self.gym
         if gym is not None:
             plain = [e for e in ready if e.kid is None and not e.scout]
@@ -2002,8 +2111,10 @@ class Actor:
         if not need:
             groups.append((0, len(frames), policy.launch([], n_act, **kw)))
         else:
-            launch_enc = getattr(policy, "launch_encoded", None)
-            for lo, hi in group_ranges(tok.bucket_of(enc.n_tokens), self.cfg.min_group, self.cfg.max_batch):
+            launch_enc = None if getattr(policy, "routes_samples", False) else getattr(policy, "launch_encoded", None)
+            ranges = ([(0, len(frames))] if getattr(policy, "expert_graphs", None) else
+                      group_ranges(tok.bucket_of(enc.n_tokens), self.cfg.min_group, self.cfg.max_batch))
+            for lo, hi in ranges:
                 if greedy is not None:
                     kw["greedy_rows"] = greedy[lo:hi]
                 if crit is not None:
@@ -4098,6 +4209,8 @@ class Actor:
             "throttled_s": self._throttled_ns / 1e9,
             "sampling_version": getattr(self.source, "weights_version", None),
         }
+        if getattr(self.policy, "expert_graphs", None):
+            rep["route_graphs"] = self.policy.route_graph_stats()
         if self.taste is not None:
             rep["taste"] = self.taste.take()
         if self.plan_stats is not None:

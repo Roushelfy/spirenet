@@ -16,6 +16,9 @@ public static class GameAssemblies
     /// <summary>SHA256 of the unmodified sts2.dll v0.114.0 (commit a7b9a9c0).</summary>
     public const string PinnedSts2Sha256 = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d";
 
+    /// <summary>SHA256 of sts2.dll v0.114.0 (commit a7b9a9c0) from the macOS x86_64 Steam build (data_sts2_macos_x86_64).</summary>
+    public const string MacX64Sts2Sha256 = "4ddce0785ee4486140b4689e1232fdb2dfa410ce24b400946dc6e947c8eadfab";
+
     /// <summary>release_info.json of the pinned build (version and commit).</summary>
     public const string PinnedVersion = "v0.114.0";
 
@@ -28,6 +31,9 @@ public static class GameAssemblies
 
     public static string Sts2Sha256 { get; private set; } = "";
 
+    /// <summary>SHA256 of the sts2.dll file actually loaded (differs from <see cref="Sts2Sha256"/> for the macOS build).</summary>
+    public static string ActualSts2Sha256 { get; private set; } = "";
+
     public static void Install(string? explicitGameDir)
     {
         GameDir = Locate(explicitGameDir);
@@ -35,6 +41,15 @@ public static class GameAssemblies
         using (FileStream fs = File.OpenRead(sts2))
         {
             Sts2Sha256 = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        // Local patch: also accept the macOS x86_64 build of the same release (v0.114.0, commit a7b9a9c0). Its
+        // localization bundle matches the pin bit for bit; the catalog hash checks the game content at export.
+        // The release is then identified by the canonical (pinned) hash everywhere downstream (vocab.json, logs),
+        // so the released vocabulary and its hash stay unchanged; ActualSts2Sha256 keeps the file's own hash.
+        ActualSts2Sha256 = Sts2Sha256;
+        if (Sts2Sha256 == MacX64Sts2Sha256)
+        {
+            Sts2Sha256 = PinnedSts2Sha256;
         }
         if (Sts2Sha256 != PinnedSts2Sha256)
         {

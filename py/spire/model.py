@@ -1049,9 +1049,7 @@ class SpireNet(nn.Module):
             source_ref, target_ref, seat_ref = refs.chunk(3, dim=1)
             scale = torch.where(is_mend, self.mend_target_gate, 1).unsqueeze(1)
             refs = torch.cat([source_ref, target_ref * scale, seat_ref], dim=1)
-        a = P_act.to(h.dtype) + self.act_refs(refs) + self.act_ctx(h[:, 0]).repeat_interleave(A, 0)
-        if cm_act_delta is not None:
-            a = a + cm_act_delta.to(a.dtype)
+        score = self._action_scores(P_act, refs, h[:, 0], cm_act_delta, batch)
         if self.cycle_ban:
             # All collators and graph inputs already carry the stored history.
             # One mask keeps behavior/learner mixtures and entropy on the same legal set.
@@ -1060,10 +1058,10 @@ class SpireNet(nn.Module):
             action_ids = torch.arange(1, A + 1, device=act_mask.device)
             only = bans[:, :1]
             if self.rules_mode != "mask":
-                return self._rules_policy(a, act_mask, action_ids, bans, h[:, 0], B, A), h, c
+                return self._rules_policy(score, act_mask, action_ids, bans, h[:, 0]), h, c
             act_mask = (act_mask & ~(action_ids[None, :, None] == bans[:, None, :]).any(2)
                         & ((only >= 0) | (action_ids[None, :] == -only)))
-        logits = self.act_score(a).view(B, A).float().masked_fill(~act_mask, float("-inf"))
+        logits = score.masked_fill(~act_mask, float("-inf"))
 
         # 6. heads on the global token
         g = h[:, 0]
@@ -1079,8 +1077,21 @@ class SpireNet(nn.Module):
         v = (F.softmax(v_logits, dim=-1) * self.val_centers).sum(-1)
         return {"value": v, "value_logits": v_logits}
 
-    def _rules_policy(self, a: Tensor, act_mask: Tensor, action_ids: Tensor, bans: Tensor, g: Tensor, B: int,
-                      A: int) -> dict[str, Tensor]:
+    def _action_scores(self, actions: Tensor, refs: Tensor, g: Tensor, delta: Tensor | None,
+                       batch: Batch) -> Tensor:
+        return self._score_with_head(actions, refs, g, delta, self.act_refs, self.act_ctx, self.act_score)
+
+    @staticmethod
+    def _score_with_head(actions: Tensor, refs: Tensor, g: Tensor, delta: Tensor | None,
+                         project_refs: nn.Module, project_ctx: nn.Module, score: nn.Module) -> Tensor:
+        n_actions = actions.shape[0] // g.shape[0]
+        a = actions.to(g.dtype) + project_refs(refs) + project_ctx(g).repeat_interleave(n_actions, 0)
+        if delta is not None:
+            a = a + delta.to(a.dtype)
+        return score(a).view(g.shape[0], n_actions).float()
+
+    def _rules_policy(self, score: Tensor, act_mask: Tensor, action_ids: Tensor, bans: Tensor,
+                      g: Tensor) -> dict[str, Tensor]:
         """Steps 5 and 6 in "teach" / "free" (spire.rules): ``keep`` = host-legal minus the commit / cycle masked rows
         (the positive slots); acting logits: "teach" = the "mask" mode's (``keep`` and the removal rule's one row),
         "free" = ``keep``; plus the removal teach term over ``keep``."""
@@ -1089,7 +1100,6 @@ class SpireNet(nn.Module):
         only = bans[:, :1]
         rule = (only < 0) & (action_ids[None, :] == -only)
         legal = keep if self.rules_mode == "free" else keep & ((only >= 0) | rule)
-        score = self.act_score(a).view(B, A).float()
         aux = self.aux_head(g).float()
         return {"logits": score.masked_fill(~legal, float("-inf")), **self._value_outputs(g),
                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2],

@@ -1271,6 +1271,7 @@ class SegmentRing:
         self.stats = RingStats()
         self._q: deque[Segment] = deque()
         self._n = 0
+        self._input_finished = False
         self._cv = threading.Condition()
 
     def __len__(self) -> int:
@@ -1282,6 +1283,8 @@ class SegmentRing:
 
     def put(self, seg: Segment) -> None:
         with self._cv:
+            if self._input_finished:
+                raise RuntimeError("cannot put a segment after the input is finished")
             self._q.append(seg)
             self._n += len(seg)
             self.stats.put_segments += 1
@@ -1292,13 +1295,20 @@ class SegmentRing:
                 self.stats.evicted_samples += len(old)
             self._cv.notify_all()
 
+    def finish_input(self) -> None:
+        """Wake the learner to consume any remaining segments and finish."""
+        with self._cv:
+            self._input_finished = True
+            self._cv.notify_all()
+
     def take(self, min_samples: int, *, current_version: int | None = None, max_staleness: int | None = None,
              timeout: float | None = None) -> list[Segment] | None:
         """Pop the oldest segments until they hold >= ``min_samples`` samples.
 
         Segments whose oldest step is more than ``max_staleness`` versions behind
         ``current_version`` are discarded (counted). Blocks up to ``timeout`` seconds
-        (``None`` = forever); returns ``None`` on timeout, leaving the ring untouched.
+        (``None`` = forever); returns ``None`` on timeout. After input finishes, the last
+        batch can be shorter and an empty list indicates that all samples were consumed.
         """
         if max_staleness is not None and current_version is None:
             raise ValueError("max_staleness needs current_version")
@@ -1309,6 +1319,9 @@ class SegmentRing:
                     assert current_version is not None
                     self._evict_stale(current_version - max_staleness)
                 if self._n >= min_samples:
+                    break
+                if self._input_finished:
+                    min_samples = self._n
                     break
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:

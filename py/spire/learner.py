@@ -54,7 +54,8 @@ from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
 from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys, batch_potion_mask,
                             choice_uniform_probs, exploration_table, kind_coefficients, legal_uniform_log_probs,
-                            potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, uniform_cross_entropy)
+                            potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, sample_choice_keys,
+                            sample_potion_mask, uniform_cross_entropy)
 from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
 from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
@@ -73,6 +74,7 @@ from .kickstart import (A_ERR, A_ERR2, A_LOSS, A_RET, A_RET2, N_ACC, KickstartCo
                         kick_loss, refade_after_resume, smooth_table, teacher_active)
 from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
+from .specialists import ExpertOptimizers, RoutedSpireNet
 from .replica import Replica, normalize_replica_devices
 from .tokenize import CYCLE_BAN_SLOTS, Ent, SampleBlock, Tokenizer
 from .trainstep import C_ADV, C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
@@ -858,7 +860,24 @@ class Learner:
         # the critic tower (notes/critic/contract.md 4.3): its own AdamW groups (lr ppo.critic.lr, constant, no KL
         # brake), its own gradient clip; the trunk's groups are those of a network without the tower
         self.critic_cfg = cfg.critic
-        if cfg.critic is not None:
+        if isinstance(model, RoutedSpireNet):
+            if fast or graphs or compile_model or replica_device or cfg.critic is not None or cfg.exit_coef > 0:
+                raise ValueError("combat/macro experts require eager PPO without replicas, a privileged critic or ExIt")
+
+            def expert_optimizer(expert: nn.Module) -> torch.optim.AdamW:
+                groups = _param_groups(
+                    expert, cfg.weight_decay,
+                    plan_lr_mult=cfg.plans.plan_lr_mult if cfg.plans.on else 1.0,
+                    public_inputs_v2_lr_mult=cfg.public_inputs_v2_lr_mult,
+                    fool_mech_lr_mult=cfg.fool_mech_lr_mult,
+                    crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
+                    class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
+                )
+                return torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
+
+            self.opt = ExpertOptimizers(model, expert_optimizer)
+            self.expert_ema_steps = {name: 0 for name in model.experts}
+        elif cfg.critic is not None:
             assert isinstance(model, SpireNet) and model.critic is not None, "ppo.critic needs model.critic"
             groups = critic_mod.optimizer_groups(
                 self.model, cfg.weight_decay, cfg.critic.lr,
@@ -877,7 +896,8 @@ class Learner:
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
             )
-        self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
+        if not isinstance(model, RoutedSpireNet):
+            self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         for g in self.opt.param_groups:
             if not g.get("critic"):
                 g["lr"] = float(cfg.lr * g.get("lr_mult", 1.0))
@@ -999,6 +1019,20 @@ class Learner:
                  crit: np.ndarray | None = None) -> dict[str, Tensor]:
         """``teacher``: also its logits / value on the same collated batch (``teacher_logits`` / ``teacher_value``);
         ``crit`` (the samples' CRIT rows): ``forward_critic`` instead of ``forward`` (``vc``, ``win_logit_c``)."""
+        if isinstance(model, RoutedSpireNet):
+            assert isinstance(self.tokenizer, Tokenizer) and teacher is None and crit is None
+            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
+                out = model.forward_samples(self.tokenizer, samples, self.device)
+            actions = out["logits"].shape[1]
+            if self.cfg.exploration_choice_uniform:
+                out["choice_keys"] = torch.as_tensor(sample_choice_keys(
+                    samples, self._choice_verb_slot, actions,
+                    exclude_discard_potion=self.cfg.exclude_discard_potion_uniform,
+                ), device=self.device)
+            if self._potion_eps > 0.0:
+                out["potion_mask"] = torch.as_tensor(sample_potion_mask(samples, self._pot_verb_slot, actions),
+                                                     device=self.device)
+            return out
         batch = {k: v.to(self.device, non_blocking=True) for k, v in self.tokenizer.collate(samples).items()}
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
             out = model(batch) if crit is None else \
@@ -1269,6 +1303,21 @@ class Learner:
         if crit_stats is not None:
             metrics["critic"] = self._critic_end(crit_stats, stats)
         metrics.update(self._batch_metrics(rb))
+        metrics["mode_samples"] = {}
+        for name, mask in (("combat", rb.in_combat), ("macro", ~rb.in_combat)):
+            mode_policy = mask[kept_rows] & (rb.n_legal[kept_rows] > 1)
+            metrics["mode_samples"][name] = {"collected": int(mask.sum()), "kept": int(mask[rows].sum()),
+                                                "kept_multi_action": int(mode_policy.sum())}
+        if isinstance(self.model, RoutedSpireNet):
+            metrics["experts"] = {
+                name: {"samples": int(mask.sum()), "ema_steps": self.expert_ema_steps[name],
+                       "value_support_saturated": int(np.count_nonzero(
+                           (rb.returns[mask] < self._val_vmin) | (rb.returns[mask] > self._val_vmax)
+                       )) if self._hl_gauss else 0,
+                       "explained_variance": explained_variance(rb.values[mask], rb.returns[mask])
+                       if mask.sum() > 1 else None}
+                for name, mask in (("combat", rb.in_combat), ("macro", ~rb.in_combat))
+            }
         if conf is not None:
             kinds, counts = np.unique(rb.kinds, return_counts=True)
             metrics.update(conf_keep=self.confident_keep, conf_tau=self.confident_tau, conf_taken=int(conf.sum()),
@@ -2532,6 +2581,19 @@ class Learner:
         """EMA of the online weights with warm-up (``decay_t = min(decay, (1 + t) / (10 + t))``, py-review 5.1:
         without it a short run's EMA keeps a large share of the random initialisation). ``found`` (device
         scalar, 1 = this minibatch's step was skipped as non-finite) zeroes the update without a sync."""
+        if isinstance(self.model, RoutedSpireNet):
+            assert found is None and isinstance(self.ema, RoutedSpireNet)
+            for name, net in self.model.experts.items():
+                if any(p.grad is not None for p in net.parameters()):
+                    weight = ema_weight(self.cfg.ema_decay, self.expert_ema_steps[name])
+                    self.expert_ema_steps[name] += 1
+                    ema = self.ema.experts[name]
+                    for avg, param in zip(ema.parameters(), net.parameters()):
+                        avg.lerp_(param, weight)
+                    for avg, buf in zip(ema.buffers(), net.buffers()):
+                        avg.copy_(buf)
+            self.ema_steps += 1
+            return
         w = ema_weight(self.cfg.ema_decay, self.ema_steps)
         self.ema_steps += 1
         ema_p: list[Tensor] = list(self.ema.parameters())
@@ -2586,6 +2648,8 @@ class Learner:
         counters: dict[str, Any] = {"version": self.version, "updates": self.updates, "samples_seen": self.samples_seen,
                                     "ema_steps": self.ema_steps,
                                     "negative_staleness_samples": self.negative_staleness_samples}
+        if isinstance(self.model, RoutedSpireNet):
+            counters["expert_ema_steps"] = dict(self.expert_ema_steps)
         if self.cfg.kickstart.on:  # schedule position, phase, release and the teacher's identity (never its weights)
             counters["kickstart"] = {"u": self.kick_u, "teacher": self.cfg.kickstart.teacher,
                                      "teacher_sha256": self.teacher_sha256, "phase": self.cfg.kickstart.phase,
@@ -2923,6 +2987,8 @@ class Learner:
         else:
             self.shaping_start_update = None
         self.ema_steps = int(c.get("ema_steps", 1 << 30))  # older checkpoints: warm-up long over
+        if isinstance(self.model, RoutedSpireNet):
+            self.expert_ema_steps = {name: int(c["expert_ema_steps"][name]) for name in self.model.experts}
         ks = self.cfg.kickstart
         if "kickstart" in c:  # a kickstarted run: the same teacher, the schedule continues (or is over)
             kc = c["kickstart"]
