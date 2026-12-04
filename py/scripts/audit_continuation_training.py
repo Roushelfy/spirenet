@@ -80,7 +80,8 @@ def job_starts(records: list[dict]) -> dict:
     return starts
 
 
-def audit_run(root: Path, plan: dict, run: dict, job_record: dict, allocated: dict, start_end: tuple) -> dict:
+def audit_run(root: Path, plan: dict, run: dict, job_records: list[dict], resources: dict,
+              accounting_starts: dict, recovery: dict | None) -> dict:
     name = run["name"]
     directory = root / "train" / name
     metrics = directory / "metrics.jsonl"
@@ -89,8 +90,13 @@ def audit_run(root: Path, plan: dict, run: dict, job_record: dict, allocated: di
     learner = [row for row in rows if row["kind"] == "learner"]
     stops = [row for row in rows if row.get("what") == "stop"]
     starts = [row for row in rows if row.get("what") == "start"]
-    if len(starts) != len(stops) or any(row["reason"] != "max_env_decisions" for row in stops):
-        raise ValueError(f"{name}: incomplete exact-budget process lifetime evidence")
+    lifetimes = []
+    for start, stop in zip(starts, stops, strict=True):
+        if stop["reason"] == "max_env_decisions":
+            lifetimes.append((start, stop))
+        elif (recovery is None or recovery["start_event"] != start or recovery["stop_event"] != stop
+              or recovery["additional_decisions_in_failed_start"] != 0):
+            raise ValueError(f"{name}: incomplete exact-budget process lifetime evidence")
     summaries = {}
     initial = run["initial_updates"]
     previous_updates = initial
@@ -98,7 +104,7 @@ def audit_run(root: Path, plan: dict, run: dict, job_record: dict, allocated: di
     parent_clock = refs["parents"][run["suite"]]["counters"]["ema_steps"]
     previous_clock = parent_clock
     totals = Counter()
-    for label, stop in zip(LABELS, stops, strict=True):
+    for label, (start, stop) in zip(LABELS, lifetimes, strict=True):
         receipt = freeze_stop(root, name, label, create=False)
         state = read(Path(receipt["train_state"]["path"]))
         updates = receipt["counters"]["updates"]
@@ -138,19 +144,25 @@ def audit_run(root: Path, plan: dict, run: dict, job_record: dict, allocated: di
         ) for mode in MODES):
             raise ValueError(f"{name}: neither side of the stage contract may silently omit learning")
         terminal_checkpoints = [row for row in rows if row["kind"] == "checkpoint"
-                                and row["reason"] == "final" and row["updates"] == updates]
+                                and row["reason"] == "final" and row["updates"] == updates
+                                and start["t"] <= row["t"] <= stop["t"]]
         if len(terminal_checkpoints) != 1:
             raise ValueError(f"{name}: cannot determine final queue exposure at {label}")
         ring = terminal_checkpoints[0]["ring_modes"]
         totals["stale_dropped"] += sum(ring["stale_dropped"].values())
         totals["capacity_dropped"] += sum(ring["capacity_dropped"].values())
-        allocated_seconds = allocated["elapsed_seconds"] if label == LABELS[-1] else max(
-            0, min(allocated["elapsed_seconds"], stop["t"] - start_end[0]),
-        )
+        allocated_gpu_seconds = 0
+        for allocation in job_records:
+            job = allocation["job"]
+            allocated = resources[job]
+            seconds = allocated["elapsed_seconds"]
+            if label != LABELS[-1] and seconds:
+                seconds = max(0, min(seconds, stop["t"] - accounting_starts[job][0]))
+            allocated_gpu_seconds += seconds * allocated["gpus"]
         summaries[label] = {
             "decision_stop": state["decisions"], "learner_updates": updates - initial, "ema_steps": clock,
             "phase": stage, "run_start": state["starts"], "learner_stage_displacements": dict(nonzero),
-            "gpu_hours": allocated_seconds * allocated["gpus"] / 3600,
+            "gpu_hours": allocated_gpu_seconds / 3600,
             "samples_and_exposures": dict(totals),
             "checkpoint": receipt["checkpoint"],
             "outcome_counters": {key: state[key] for key in (
@@ -158,7 +170,8 @@ def audit_run(root: Path, plan: dict, run: dict, job_record: dict, allocated: di
             )},
         }
         previous_updates, previous_clock = updates, clock
-    return {"registered": run, "slurm": job_record | allocated, "metrics": reference(metrics), "stops": summaries}
+    return {"registered": run, "slurm": [row | resources[row["job"]] for row in job_records],
+            "metrics": reference(metrics), "stops": summaries, "zero_decision_start_recovery": recovery}
 
 
 def run(root: Path) -> dict:
@@ -171,12 +184,16 @@ def run(root: Path) -> dict:
         raise ValueError("Wait for complete Slurm accounting before finalizing the resource audit")
     train_jobs = [row for row in ledger if row["stage"] == "train"]
     starts = job_starts(train_jobs)
-    latest = {row["item"]: row for row in train_jobs}
+    amendment = root / "roster-recovery/manifest.json"
+    recoveries = read(amendment)["branches"] if amendment.exists() else {}
     audits = {}
     for record in protocol["runs"]:
-        job_row = latest[record["name"]]
-        job = job_row["job"]
-        audits[record["name"]] = audit_run(root, protocol, record, job_row, resources[job], starts[job])
+        name = record["name"]
+        allocations = [row for row in train_jobs if row["item"] == name]
+        recovery = recoveries.get(name)
+        if recovery is not None and allocations[-1]["roster_recovery"]["sha256"] != reference(amendment)["sha256"]:
+            raise ValueError(f"{name}: zero-decision startup recovery changed after submission")
+        audits[name] = audit_run(root, protocol, record, allocations, resources, starts, recovery)
     if sum(row["stops"]["d1m"]["decision_stop"] for row in audits.values()) != protocol["training_decisions"]:
         raise ValueError("Generated environment decisions exceed or fall short of the fixed matrix")
     stages = {}

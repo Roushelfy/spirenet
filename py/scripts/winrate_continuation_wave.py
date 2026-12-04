@@ -107,7 +107,7 @@ def register(root: Path, project: Path, old: Path, validation: Path, trainer: Pa
     if (root / "protocol.json").exists():
         raise ValueError("Continuation matrix is already registered")
     torch.set_num_threads(2)
-    for rel in ("configs", "branches", "logs", "cache/cuda", "tmp", "diagnostics"):
+    for rel in ("configs", "branches", "logs", "cache/cuda", "tmp", "diagnostics", "exclusion-panels"):
         (root / rel).mkdir(parents=True, exist_ok=True)
     v_plan, _, _ = verify_registration(validation)
     source = command("git", "-C", str(trainer), "rev-parse", "HEAD")
@@ -130,14 +130,25 @@ def register(root: Path, project: Path, old: Path, validation: Path, trainer: Pa
     archived = read(c_root / "protocol.json")
     panels = {name: archived[f"{name}_panel"] for name in ("screening", "ranking")}
     source_exclusions = read(validation / "seed-exclusion.json")
-    exclusions = {item["path"] for item in source_exclusions["sources"] if item["kind"] == "panel"}
-    exclusions.add(v_plan["validation_panel"]["path"])
-    rosters = {}
-    for path in sorted(exclusions):
-        rosters[path] = reference(Path(path))
-    if any(rosters[panel["path"]]["sha256"] != panel["sha256"]
+    exclusions = {item["path"]: item["sha256"] for item in source_exclusions["sources"] if item["kind"] == "panel"}
+    exclusions[v_plan["validation_panel"]["path"]] = v_plan["validation_panel"]["sha256"]
+    if any(exclusions[panel["path"]] != panel["sha256"]
            for panel in (*panels.values(), v_plan["validation_panel"])):
         raise ValueError("Continuation seed exclusions do not preserve the registered evaluation panels")
+    rosters = {}
+    for path, expected in sorted(exclusions.items()):
+        source_path = Path(path)
+        if digest(source_path) != expected:
+            raise ValueError(f"Prior exclusion panel changed at {source_path}")
+        # Own byte-identical snapshots so another study can remove its source worktree.
+        snapshot = root / "exclusion-panels" / f"{expected}.json"
+        if not snapshot.exists():
+            pending = snapshot.with_suffix(".tmp")
+            pending.write_bytes(source_path.read_bytes())
+            pending.replace(snapshot)
+        if digest(snapshot) != expected:
+            raise ValueError(f"Invalid exclusion panel snapshot at {snapshot}")
+        rosters[path] = reference(snapshot) | {"archived_source": str(source_path)}
     if set(load_panel(panels["screening"])["seeds"]).intersection(load_panel(panels["ranking"])["seeds"]):
         raise ValueError("The original development panels overlap")
     assignment = seed_check(project, root)
@@ -161,7 +172,8 @@ def register(root: Path, project: Path, old: Path, validation: Path, trainer: Pa
                 config = read(Path(parent["training_config"]["path"]))
                 config.update(seed=seed, run_name=name, run_root=str(root / "train"),
                               continuation=str(branch_path), max_env_decisions=MILESTONES[0],
-                              exclude_seed_panels=sorted(rosters), initialize_ema="", resume_from="",
+                              exclude_seed_panels=sorted({record["path"] for record in rosters.values()}),
+                              initialize_ema="", resume_from="",
                               run_start=0)
                 freeze(config_path, config)
                 spec = {"arm": arm, "seed": seed, "streams": stream_seeds(seed), "milestones": list(MILESTONES),
