@@ -1,0 +1,127 @@
+"""Opt-in read-only optimizer and exposure accounting for eager PPO."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+
+from .specialists import RoutedSpireNet, SharedHeadSpireNet
+
+
+OBJECTIVES = ("policy", "value", "win", "floors", "hp", "removal")
+
+
+def distribution(values: np.ndarray) -> dict[str, float | int | None]:
+    if not len(values):
+        return {"count": 0, "mean": None, "p01": None, "p50": None, "p99": None}
+    q = np.quantile(values, (0.01, 0.5, 0.99))
+    return {"count": len(values), "mean": float(values.mean()),
+            "p01": float(q[0]), "p50": float(q[1]), "p99": float(q[2])}
+
+
+def parameter_partitions(model: nn.Module) -> dict[str, list[nn.Parameter]]:
+    if isinstance(model, RoutedSpireNet):
+        return {mode: list(expert.parameters()) for mode, expert in model.experts.items()}
+    if not isinstance(model, SharedHeadSpireNet):
+        return {"shared": list(model.parameters())}
+    result: dict[str, list[nn.Parameter]] = {"shared": [], "combat_head": [], "macro_head": []}
+    for name, parameter in model.named_parameters():
+        prefix = name.partition(".")[0]
+        if prefix in {"act_refs", "act_ctx", "act_score"}:
+            result["combat_head"].append(parameter)
+        elif prefix in {"macro_refs", "macro_ctx", "macro_score"}:
+            result["macro_head"].append(parameter)
+        else:
+            result["shared"].append(parameter)
+    return result
+
+
+def norm(tensors: Sequence[Tensor]) -> float:
+    if not tensors:
+        return 0.0
+    norms = [torch.linalg.vector_norm(tensor.detach().float()) for tensor in tensors]
+    return float(torch.linalg.vector_norm(torch.stack(norms)))
+
+
+class ModeDiagnostics:
+    def __init__(self, model: nn.Module, in_combat: np.ndarray, advantage: np.ndarray,
+                 normalized_advantage: Tensor, returns: np.ndarray) -> None:
+        self.mode = in_combat
+        self.advantage, self.normalized_advantage = advantage, normalized_advantage.detach().cpu().numpy()
+        self.returns = returns
+        self.parameters = parameter_partitions(model)
+        self.owners = {id(p): name for name, params in self.parameters.items() for p in params}
+        self.initial = {id(p): p.detach().clone() for params in self.parameters.values() for p in params}
+        self.backward = np.zeros((len(in_combat), len(OBJECTIVES)), dtype=np.int32)
+        self.applied = np.zeros_like(self.backward)
+        self.pending: list[tuple[np.ndarray, np.ndarray]] = []
+        self.policy_stats: dict[bool, list[np.ndarray]] = {False: [], True: []}
+        self.loss_sums = np.zeros((2, len(OBJECTIVES) + 1), dtype=np.float64)
+        self.steps: list[dict] = []
+
+    def micro(self, rows: np.ndarray, masks: Sequence[Tensor], statistics: Sequence[Tensor],
+              losses: Sequence[Tensor]) -> None:
+        """Record one completed backward micro-batch using the original rollout row IDs."""
+        mask = torch.stack(tuple(masks), dim=1).detach().cpu().numpy().astype(bool)
+        stats = torch.stack(tuple(statistics), dim=1).detach().float().cpu().numpy()
+        contributions = torch.stack(tuple(losses), dim=1).detach().float().cpu().numpy()
+        self.backward[rows] += mask
+        self.pending.append((rows, mask))
+        for mode in (False, True):
+            selected = self.mode[rows] == mode
+            self.policy_stats[mode].append(stats[selected & mask[:, 0]])
+            self.loss_sums[mode] += contributions[selected].sum(axis=0, dtype=np.float64)
+
+    def pre_clip(self) -> dict[str, float]:
+        return {name: norm([p.grad for p in params if p.grad is not None])
+                for name, params in self.parameters.items()}
+
+    def finish_minibatch(self, ok: bool, pre_clip: dict[str, float], global_norm: float | None,
+                         max_norm: float, groups: Sequence[Mapping]) -> None:
+        if ok:
+            for rows, masks in self.pending:
+                self.applied[rows] += masks
+        self.pending.clear()
+        lrs: dict[str, list[float]] = {name: [] for name in self.parameters}
+        if ok:
+            for group in groups:
+                active = {self.owners[id(p)] for p in group["params"] if p.grad is not None}
+                for owner in active:
+                    lrs[owner].append(float(group["lr"]))
+        self.steps.append({
+            "optimizer_step": ok, "applied_lrs": lrs,
+            "pre_clip_grad_norm": {name: value if np.isfinite(value) else None for name, value in pre_clip.items()},
+            "global_pre_clip_norm": global_norm,
+            "global_clip_factor": min(1.0, max_norm / (global_norm + 1e-6)) if ok and global_norm is not None else None,
+        })
+
+    def result(self) -> dict:
+        modes = {}
+        for combat, name in ((True, "combat"), (False, "macro")):
+            mask = self.mode == combat
+            rows = self.backward[mask]
+            applied = self.applied[mask]
+            statistics = (np.concatenate(self.policy_stats[combat])
+                          if self.policy_stats[combat] else np.zeros((0, 4), dtype=np.float32))
+            mode_losses = self.loss_sums[combat]
+            modes[name] = {
+                "unique_backward": dict(zip(OBJECTIVES, np.count_nonzero(rows, axis=0).tolist())),
+                "backward_exposures": dict(zip(OBJECTIVES, rows.sum(axis=0).tolist())),
+                "unique_applied": dict(zip(OBJECTIVES, np.count_nonzero(applied, axis=0).tolist())),
+                "applied_exposures": dict(zip(OBJECTIVES, applied.sum(axis=0).tolist())),
+                "weighted_loss_sums": dict(zip((*OBJECTIVES, "entropy_bonus"), mode_losses.tolist())),
+                "advantage_input": distribution(self.advantage[mask]),
+                "advantage_after_normalization": distribution(self.normalized_advantage[mask]),
+                "return": distribution(self.returns[mask]),
+                "approximate_kl": distribution(statistics[:, 0]),
+                "importance_ratio": distribution(statistics[:, 1]),
+                "clip_rate": float(statistics[:, 2].mean()) if len(statistics) else None,
+                "behavior_entropy": distribution(statistics[:, 3]),
+            }
+        partitions = {name: {
+            "optimizer_steps": sum(bool(step["applied_lrs"][name]) for step in self.steps),
+            "parameter_displacement_l2": norm([p.detach() - self.initial[id(p)] for p in params]),
+        } for name, params in self.parameters.items()}
+        return {"modes": modes, "partitions": partitions, "minibatches": self.steps}

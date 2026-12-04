@@ -236,6 +236,7 @@ class LearnerSection:
     fast: bool = True  # CUDA: asynchronous C-collation micro-steps (spire.trainstep)
     cuda_graphs: bool = True  # CUDA + fast: one CUDA graph per padded micro-batch shape
     compile: bool = False  # CUDA + fast: torch.compile the training forward (dynamic shapes; alt/speed: 1.5-1.7x)
+    mode_diagnostics: bool = False  # eager PPO exposure and optimizer telemetry
     bag_atomic: bool = False  # atomic embedding-bag table gradient (model._BagSum; alt/speed: 1.1x)
     # back-pressure when the learner is the bottleneck (the segment backlog = samples received, not yet trained):
     #   "throttle"    actors stop launching inference while backlog >= backlog_high_iterations x iteration_samples
@@ -769,6 +770,8 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
+    if not cfg.learner.mode_diagnostics:
+        del d["learner"]["mode_diagnostics"]
     if not cfg.initialize_ema:
         del d["initialize_ema"]
     if not cfg.combat_macro_experts:
@@ -1562,6 +1565,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       confident_exempt_kinds=ls.confident_exempt_kinds,
                       confident_policy_only=ls.confident_policy_only,
                       confident_unbiased_mode=ls.confident_unbiased_mode,
+                      mode_diagnostics=ls.mode_diagnostics,
                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
                       plan_k=plan_lib.k if plan_lib is not None else 0)
@@ -2396,7 +2400,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "explained_variance", "explained_variance_by_kind", "grad_norm", "nonfinite_skipped", "illegal_chosen",
             "lr", "samples", "version", "updates", "samples_seen", "staleness_mean", "staleness_max",
             "segment_staleness_hist", "return_mean", "value_mean", "reward_mean", "adv_std", "frac_single_action",
-            "sample_counts_by_kind", "sample_share_by_kind", "mode_samples",
+            "sample_counts_by_kind", "sample_share_by_kind", "mode_samples", "optimization_modes",
             "time_prep", "time_train", "samples_per_s", "wait_s", "ring", "ring_samples", "transfer", "cuda_mem_mb",
             "early_stop", "epochs_done", "lag_s", "fast_path", "stepper", "advice", "taste", "calc_gate", "ahead_gate",
             "kickstart",

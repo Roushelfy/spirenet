@@ -38,7 +38,8 @@ def build_learner(config, tokenizer, catalog, checkpoint):
                       confident_tau=ls.confident_tau, confident_seed=config.seed,
                       confident_exempt_kinds=ls.confident_exempt_kinds,
                       confident_policy_only=ls.confident_policy_only,
-                      confident_unbiased_mode=ls.confident_unbiased_mode)
+                      confident_unbiased_mode=ls.confident_unbiased_mode,
+                      mode_diagnostics=ls.mode_diagnostics)
     learner.load(checkpoint)
     return learner
 
@@ -154,6 +155,7 @@ def main():
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--reuse-segments", type=Path)
     parser.add_argument("--deterministic", action="store_true")
+    parser.add_argument("--mode-diagnostics", action="store_true")
     args = parser.parse_args()
     output = args.out.resolve()
     if output.is_relative_to(args.archive.resolve()):
@@ -163,7 +165,8 @@ def main():
     torch.use_deterministic_algorithms(args.deterministic)
     torch.cuda.set_device(0)
     cfg = load_config(args.archive/"profile/resume-configs"/f"{args.member}.json")
-    cfg = replace(cfg, run_root=str(output.parent),run_name=output.name)
+    cfg = replace(cfg, run_root=str(output.parent), run_name=output.name,
+                  learner=replace(cfg.learner, mode_diagnostics=args.mode_diagnostics))
     vocab, catalog = load_vocab(cfg)
     tok = Tokenizer(vocab,cfg.tokenizer)
     initial_dir = args.archive/"train"/args.member/"ckpt"
@@ -209,6 +212,9 @@ def main():
     for i,(a,b) in enumerate(zip(observed[1:],second,strict=True),1):
         require_equal({k:v for k,v in a.items() if k not in costs},
                       {k:v for k,v in b.items() if k not in costs}, f"update_metrics[{i}]")
+    if args.mode_diagnostics:
+        rows = [entry["optimization_modes"] for entry in observed]
+        (output/"optimization-modes.json").write_text(json.dumps(rows, indent=2)+"\n")
     summary = {"member":args.member,"initial_checkpoint":str(initial),"initial_sha256":digest(initial),
                "panel_sha256":digest(args.panel),"batch_sizes":[sum(map(len,batch)) for batch in batches],
                "fixture_directory":str(args.reuse_segments or output),

@@ -49,6 +49,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, parse_advice
+from .mode_diagnostics import ModeDiagnostics
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
@@ -775,7 +776,7 @@ class Learner:
                  confident_policy_only: bool = False,
                  confident_unbiased_mode: Literal["off", "ipw_value", "state_only"] = "off",
                  rloo_alpha: float = 0.0,
-                 plan_k: int = 0) -> None:
+                 plan_k: int = 0, mode_diagnostics: bool = False) -> None:
         """``fast`` (CUDA + a :class:`~spire.tokenize.Tokenizer`): the asynchronous C-collation path of
         :mod:`spire.trainstep` for segments whose samples are :class:`~spire.tokenize.SampleBlock` s;
         ``graphs``: in that path, replay one CUDA graph per padded micro-batch shape. Otherwise (CPU, stub
@@ -789,6 +790,10 @@ class Learner:
         ``confident_tau`` / ``confident_seed`` (notes/next/round21-1121.md): a taken sample whose behaviour probability
         exp(logp_b) is >= tau goes into the minibatches with probability keep (:meth:`_kept_rows`); keep 1 = all."""
         assert cfg.kickstart.on == (teacher is not None), "a teacher iff ppo.kickstart is on"
+        if mode_diagnostics and (fast or graphs or compile_model or replica_device or teacher is not None
+                                 or cfg.critic is not None or cfg.exit_coef > 0 or cfg.taste.on or cfg.plans.commit_on):
+            raise ValueError("mode diagnostics require the eager public PPO path without teacher or action mixtures")
+        self.mode_diagnostics = mode_diagnostics
         assert acting_weights in ("online", "ema"), f"acting_weights {acting_weights!r}: 'online' or 'ema'"
         self.acting_weights = acting_weights
         assert 0.0 < confident_keep <= 1.0, f"confident_keep {confident_keep}: 0 < keep <= 1"
@@ -1207,6 +1212,7 @@ class Learner:
             self._rules_begin()
         self.model.train()
         stats: _Accum
+        diagnostics = None
         pf_fast: np.ndarray | None = None
         if blk is not None:
             stats = self._facc
@@ -1268,6 +1274,9 @@ class Learner:
                 tens.pol_mask = tens.pol_mask & torch.as_tensor(pol_keep, device=self.device, dtype=torch.bool)
             if val_w is not None:
                 tens.val_w = torch.as_tensor(val_w, device=self.device, dtype=torch.float32)
+            if self.mode_diagnostics:
+                diagnostics = ModeDiagnostics(self.model, rb.in_combat, self._policy_advantages(rb, actual_pb),
+                                              tens.adv, rb.returns)
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
                      torch.as_tensor(self._critic_targets(rb)).to(self.device, torch.float32))
@@ -1277,7 +1286,8 @@ class Learner:
             for epoch in range(cfg.epochs):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
                 for j, mb in enumerate(parts):
-                    kl = self._minibatch(rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c)
+                    kl = self._minibatch(rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c,
+                                         diagnostics=diagnostics)
                     if not self.distil and cfg.target_kl is not None and kl > cfg.target_kl:
                         early_stop = True
                         epochs_done = epoch + (j + 1) / n_mb
@@ -1293,6 +1303,8 @@ class Learner:
         if self.publisher is not None:
             self.publish()
         metrics = stats.result()
+        if diagnostics is not None:
+            metrics["optimization_modes"] = diagnostics.result()
         if exit_metrics is not None:
             metrics.update(exit_metrics)
         if cfg.kickstart.on:
@@ -2154,7 +2166,8 @@ class Learner:
         )
 
     def _minibatch(self, samples: list[Any], mb: np.ndarray, sizes: np.ndarray | None, T: _Tensors,
-                   acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None) -> float:
+                   acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None,
+                   *, diagnostics: ModeDiagnostics | None = None) -> float:
         """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3)."""
         cfg = self.cfg
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
@@ -2249,10 +2262,12 @@ class Learner:
             wm, fm, hm = T.win_mask[i].float(), T.floors_mask[i].float(), T.hp_mask[i].float()
             if vw is not None:
                 wm, fm, hm = wm * vw, fm * vw, hm * vw
-            loss_win = (F.binary_cross_entropy_with_logits(out["pwin_logit"], T.win[i], reduction="none")
-                        * wm).sum() / den["win"]
-            loss_fl = ((out["floors_pred"] - T.floors[i]).square() * fm).sum() / den["floors"]
-            loss_hp = ((out["hp_pred"] - T.hp[i]).square() * hm).sum() / den["hp"]
+            win_rows = F.binary_cross_entropy_with_logits(out["pwin_logit"], T.win[i], reduction="none") * wm
+            floor_rows = (out["floors_pred"] - T.floors[i]).square() * fm
+            hp_rows = (out["hp_pred"] - T.hp[i]).square() * hm
+            loss_win = win_rows.sum() / den["win"]
+            loss_fl = floor_rows.sum() / den["floors"]
+            loss_hp = hp_rows.sum() / den["hp"]
             loss = (loss_pi - bonus + uniform_ce + cfg.vf_coef * loss_v + cfg.aux_win * loss_win
                     + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
             if self.teacher is not None:
@@ -2282,6 +2297,26 @@ class Learner:
                 if self.distil:  # no behaviour ratio: zeros for the PPO terms
                     kl, proximal_ratio = torch.zeros_like(pmf), torch.ones_like(pmf)
                 kl_sum += kl.sum()
+                if diagnostics is not None:
+                    behavior_entropy = -(torch.where(legal, logp_beh.exp(), 0.0) * logp_beh).sum(-1)
+                    value_weights = torch.ones_like(v) if vw is None else vw
+                    value_rows = (ce_v if self._hl_gauss else 0.5 * err2 * v_scale) * value_weights
+                    if self._rules_coef_dev is not None:
+                        removal_mask = (out["rules_covered"] > 0) & (self._rules_coef_dev != 0)
+                        removal_rows = out["teach_removal"] * self._rules_coef_dev / den["all"]
+                    else:
+                        removal_mask, removal_rows = torch.zeros_like(pm), torch.zeros_like(v)
+                    diagnostics.micro(
+                        micro,
+                        (pm, (value_weights > 0) & (cfg.vf_coef != 0),
+                         (wm > 0) & (cfg.aux_win != 0), (fm > 0) & (cfg.aux_floors != 0),
+                         (hm > 0) & (cfg.aux_hp != 0), removal_mask),
+                        (kl, ratio, ((proximal_ratio - 1).abs() > cfg.clip).float(), behavior_entropy),
+                        (-surr * pmf / den["pol"], cfg.vf_coef * value_rows / den["val"],
+                         cfg.aux_win * win_rows / den["win"], cfg.aux_floors * floor_rows / den["floors"],
+                         cfg.aux_hp * hp_rows / den["hp"], removal_rows,
+                         (ent_n if cfg.ent_normalize else ent) * T.ent_coef[i] * pmf / den["pol"]),
+                    )
                 if T.combat is not None:
                     cm = T.combat[i].float() * pmf
                     acc.add_combat(-(torch.where(legal, logp_beh.exp(), 0.0) * logp_beh).sum(-1) * cm, base_ent * cm, cm)
@@ -2293,6 +2328,7 @@ class Learner:
                 acc.micro += 1
                 acc.samples += len(micro)
         params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+        pre_clip = diagnostics.pre_clip() if diagnostics is not None and ok else {}
         if ok:
             gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             ok = bool(torch.isfinite(gn))
@@ -2309,6 +2345,9 @@ class Learner:
         else:
             self.opt.zero_grad(set_to_none=True)
             acc.skipped += 1
+        if diagnostics is not None:
+            diagnostics.finish_minibatch(ok, pre_clip, float(gn) if ok else None,
+                                         cfg.grad_clip, self.opt.param_groups)
         acc.minibatches += 1
         return float(kl_sum) / den["pol"]
 
