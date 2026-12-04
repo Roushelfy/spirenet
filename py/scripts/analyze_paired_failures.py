@@ -65,12 +65,7 @@ def trace_selection(refs: dict, seed_ids: list[int]) -> list[dict]:
     return selected
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
-    root = args.study
+def load_cohort(root: Path) -> tuple[list[str], str, dict, dict]:
     p = load(root/"p1-protocol.json")
     registration = root/"p1-reference-registration.json"
     panel_path = Path(p["panel"])
@@ -96,7 +91,34 @@ def main() -> None:
             assert component["checkpoint"] == job[mode]
             assert component["architecture"] == ("single_model" if job[arm_key] == "A1" else "independent_experts")
         mixed[job["seed"],job["combat_arm"],job["macro_arm"]] = ordered_games(path,seeds)
-    seed_ids = sorted({job["seed"] for job in p["jobs"]})
+    return seeds, p["panel_sha256"], refs, mixed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("study", type=Path)
+    parser.add_argument("--extension", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    seeds, panel_sha, refs, mixed = load_cohort(args.study)
+    panel_digests = [panel_sha]
+    if args.extension is not None:
+        extension, extension_sha, extra_refs, extra_mixed = load_cohort(args.extension)
+        if set(seeds) & set(extension) or refs.keys() != extra_refs.keys() or mixed.keys() != extra_mixed.keys():
+            raise ValueError("expected disjoint games with identical frozen pair identities")
+        base_contract = load(args.study/"p1-protocol.json")
+        extra_contract = load(args.extension/"p1-protocol.json")
+        if base_contract["jobs"] != extra_contract["jobs"]:
+            raise ValueError("extension changed a mixed checkpoint")
+        base_refs = load(args.study/"p1-reference-registration.json")["matching_reference_shards"]
+        extension_refs = load(args.extension/"p1-reference-registration.json")["matching_reference_shards"]
+        if any(base_refs[k]["checkpoint_sha256"] != extension_refs[k]["checkpoint_sha256"] for k in base_refs):
+            raise ValueError("extension changed an archived checkpoint")
+        seeds += extension
+        panel_digests.append(extension_sha)
+        refs = {k: refs[k] | extra_refs[k] for k in refs}
+        mixed = {k: mixed[k] | extra_mixed[k] for k in mixed}
+    seed_ids = sorted({key[0] for key in mixed})
     labels = ("A1/A1","C/A1","A1/C","C/C")
     rates, wins = {}, {}
     for seed in seed_ids:
@@ -111,17 +133,18 @@ def main() -> None:
         diff = np.stack([wins[s][a]-wins[s][b] for s in seed_ids])
         comparisons[f"{a} vs {b}"] = {"mean":float(diff.mean()),"diagnostic_ci95":paired_interval(diff,rng),
                                       "per_seed":{s:float(row.mean()) for s,row in zip(seed_ids,diff,strict=True)}}
-    picked = trace_selection(refs,seed_ids)
     output = args.out
     output.mkdir(parents=True,exist_ok=True)
     (output/"composition.json").write_text(json.dumps(
-        {"rates":rates,"comparisons":comparisons,"panel_sha256":p["panel_sha256"],
+        {"rates":rates,"comparisons":comparisons,"panel_sha256":panel_sha,"panel_slice_digests":panel_digests,
          "games_per_checkpoint":len(seeds),"new_mixed_games":len(mixed)*len(seeds)},indent=2)+"\n")
-    with (output/"failure-trace-assignments.jsonl").open("w") as stream:
-        for item in picked:
-            stream.write(json.dumps(item,separators=(",",":"))+"\n")
     print(json.dumps(comparisons,indent=2))
-    print(f"Selected {len(picked)} paired cases for tracing on opened diagnostic seeds.")
+    if args.extension is None:
+        picked = trace_selection(refs,seed_ids)
+        with (output/"failure-trace-assignments.jsonl").open("w") as stream:
+            for item in picked:
+                stream.write(json.dumps(item,separators=(",",":"))+"\n")
+        print(f"Selected {len(picked)} paired cases for tracing on opened diagnostic seeds.")
 
 
 if __name__ == "__main__":

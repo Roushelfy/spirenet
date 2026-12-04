@@ -41,6 +41,7 @@ from .actor import (
     EpisodeJob,
     JobList,
     Policy,
+    PolicyOut,
     TorchPolicy,
     UniformPolicy,
     canonical_seed,
@@ -364,6 +365,8 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
              max_episode_decisions: int = 0, round_budget_s: float = 1200.0,
              stop: Callable[[], bool] | None = None,
              on_decision: Callable[[int, Frame, int], None] | None = None,
+             on_policy_step: Callable[[int, Frame, int, int, PolicyOut, int], None] | None = None,
+             on_terminal_frame: Callable[[int, Frame], None] | None = None,
              override: Any = None,
              on_job: Callable[[int, EpisodeJob | None], None] | None = None,
              reset_flags: int | None = None,
@@ -373,6 +376,9 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
     :class:`~spire.actor.Actor`'s per-decision callback (env id, frame, chosen action row); ``override`` its
     evaluation-only action override (:data:`spire.actor.Override`); ``on_job(env_id, job)`` is told which job an env
     starts (before its RESET; None = the env goes idle).
+    ``on_policy_step`` receives the applied action, policy version, batch output and row index during
+    processing of a decision. ``on_terminal_frame`` receives the host's actual TERMINAL frame before
+    the episode record is written. These observers should copy data that must outlive the callback.
 
     Summaries contain completed episodes only and explicitly mark partial rounds. Interrupted episodes remain
     in the JSONL log as ``shutdown``; all decisions, including unfinished games, count toward evaluation cost.
@@ -421,7 +427,8 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
     actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),
                   ActorConfig(mode="eval", max_batch=max_batch, max_episode_decisions=max_episode_decisions,
                               reset_flags=flags),
-                  on_episode=on_episode, on_decision=on_decision, override=override)
+                  on_episode=on_episode, on_decision=on_decision, on_policy_step=on_policy_step,
+                  on_terminal_frame=on_terminal_frame, override=override)
     try:
         counters = actor.run(round_stopped)
     finally:

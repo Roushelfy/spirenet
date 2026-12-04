@@ -1488,6 +1488,8 @@ class Actor:
                  config: ActorConfig = ActorConfig(), *, store: RolloutStore | None = None,
                  on_episode: Callable[[EpisodeRecord], None] | None = None,
                  on_decision: Callable[[int, Frame, int], None] | None = None,
+                 on_policy_step: Callable[[int, Frame, int, int, PolicyOut, int], None] | None = None,
+                 on_terminal_frame: Callable[[int, Frame], None] | None = None,
                  on_error: Callable[[dict[str, Any]], None] | None = None,
                  on_report: Callable[[dict[str, Any]], None] | None = None,
                  throttle: Callable[[], bool] | None = None,
@@ -1594,6 +1596,8 @@ class Actor:
         self.store = store
         self.on_episode = on_episode
         self.on_decision = on_decision
+        self.on_policy_step = on_policy_step
+        self.on_terminal_frame = on_terminal_frame
         self.on_error = on_error
         self.on_report = on_report
         self.q: queue.SimpleQueue[tuple[int, int, object]] = queue.SimpleQueue()
@@ -1926,6 +1930,8 @@ class Actor:
             env.last_facts = facts
             env.auto_steps += f.auto_steps
             env.terminal = f
+            if self.on_terminal_frame is not None:
+                self.on_terminal_frame(env.env_id, f)
             result = terminal_result_name(f.result, facts.terminal_reason)
             if self.store is not None and self.store.in_episode(env.env_id):
                 outcome = self.store.end_episode(env.env_id, facts)
@@ -2406,10 +2412,13 @@ class Actor:
                 add(envs[i].env_id, stored_facts, samples[i], a_list[k], lp[k], vl[k], version, advice[k], judged[k],
                     **extra[k])
         on_decision = self.on_decision
+        on_policy_step = self.on_policy_step
         for k, i in enumerate(live):
             env, f, fa = envs[i], frames[i], facts[i]
             if on_decision is not None:
                 on_decision(env.env_id, f, a_list[k])
+            if on_policy_step is not None:
+                on_policy_step(env.env_id, f, a_list[k], version, out, i - lo)
             if env.history is not None:
                 self.counters.card_offer_reopens += env.history.record(f, b.samples[i], a_list[k])
             if env.cycle is not None:
