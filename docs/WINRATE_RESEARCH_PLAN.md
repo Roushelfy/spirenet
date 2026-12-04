@@ -1,6 +1,10 @@
-# Current plan: fixed-C validation and C/A1 continuation
+# Fixed C validation and C/A1 continuation
 
-**Status:** proposed next tasks; this documentation commit does not launch jobs or implement the new stage/registration interfaces.
+**Status.** Both studies are complete.
+
+- The fixed evaluation compared C-fixed and A0 over 13,056 new seed pairs. C recorded 87.309% versus A0's 87.240%, with a paired difference of +0.069 percentage points and a 95% interval of −0.590 to +0.728 points. A0 remains the validated deployment baseline. [Formal validation report](https://github.com/Roushelfy/spire-advisor/blob/b2061fa335789167b01b2709c51a8b5f02ac7882/docs/experiments/c-validation-result.md)
+- The continuation comparison completed all nine exact 1M-decision runs and 18,688 development games. Staged C unfreezing averaged +1.465 percentage points over ordinary C continuation, with a 95% descriptive paired interval of −0.195 to +3.125 points. Both research routes retained their parents. The observed account-wide RTX Mid peak was 32 requested GPUs. [Continuation report](https://github.com/Roushelfy/spire-advisor/blob/b2061fa335789167b01b2709c51a8b5f02ac7882/docs/experiments/c-continuation-result.md)
+
 **Updated:** 2026-12-04 (America/New_York).
 **Branch:** `research/combat-macro-policy`.
 **Reviewed implementation:** `6cddb03a038797210513ceb3b89489d5d7f576c3`.
@@ -124,4 +128,4 @@ Before launch, freeze numeric GPU/CPU/wall caps from actual hardware and compati
 
 Use a new root such as `runs/c-validation-continuation/<study-id>/` with independent `validation/` and `continuation/` evidence. Publish accessible small manifests and summaries with exact plan/code/checkpoint hashes. Keep formal V outcomes, exploratory U outcomes, and power simulations distinct.
 
-**Execute next:** recover C-fixed/A0 identities and paired development rows; register the new bounded two-policy confirmation. In parallel recover the full A1 parent and resolved recipe, verify its native continuation, and implement the C stage contracts. Register all three U arms and common exclusions before scoring; run each arm after its applicable readiness checks, for nine exact continuation branches in total. This commit supplies the plan only.
+The original execution order was to recover the frozen policy identities and register V, then verify the C and A1 continuation paths before releasing the nine registered U runs. The linked reports record the actual implementation revisions, environment identities, allocation receipts, and study decisions.
