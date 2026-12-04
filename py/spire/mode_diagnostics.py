@@ -11,6 +11,7 @@ from .specialists import RoutedSpireNet, SharedHeadSpireNet
 
 
 OBJECTIVES = ("policy", "value", "win", "floors", "hp", "removal")
+LOSS_TERMS = (*OBJECTIVES, "entropy_bonus")
 
 
 def distribution(values: np.ndarray) -> dict[str, float | int | None]:
@@ -58,7 +59,9 @@ class ModeDiagnostics:
         self.applied = np.zeros_like(self.backward)
         self.pending: list[tuple[np.ndarray, np.ndarray]] = []
         self.policy_stats: dict[bool, list[np.ndarray]] = {False: [], True: []}
-        self.loss_sums = np.zeros((2, len(OBJECTIVES) + 1), dtype=np.float64)
+        self.loss_sums = np.zeros((2, len(LOSS_TERMS)), dtype=np.float64)
+        self.pending_loss_sums = np.zeros_like(self.loss_sums)
+        self.applied_loss_sums = np.zeros_like(self.loss_sums)
         self.steps: list[dict] = []
 
     def micro(self, rows: np.ndarray, masks: Sequence[Tensor], statistics: Sequence[Tensor],
@@ -72,7 +75,9 @@ class ModeDiagnostics:
         for mode in (False, True):
             selected = self.mode[rows] == mode
             self.policy_stats[mode].append(stats[selected & mask[:, 0]])
-            self.loss_sums[mode] += contributions[selected].sum(axis=0, dtype=np.float64)
+            mode_losses = contributions[selected].sum(axis=0, dtype=np.float64)
+            self.loss_sums[int(mode)] += mode_losses
+            self.pending_loss_sums[int(mode)] += mode_losses
 
     def pre_clip(self) -> dict[str, float]:
         return {name: norm([p.grad for p in params if p.grad is not None])
@@ -83,7 +88,9 @@ class ModeDiagnostics:
         if ok:
             for rows, masks in self.pending:
                 self.applied[rows] += masks
+            self.applied_loss_sums += self.pending_loss_sums
         self.pending.clear()
+        self.pending_loss_sums.fill(0)
         lrs: dict[str, list[float]] = {name: [] for name in self.parameters}
         if ok:
             for group in groups:
@@ -105,13 +112,14 @@ class ModeDiagnostics:
             applied = self.applied[mask]
             statistics = (np.concatenate(self.policy_stats[combat])
                           if self.policy_stats[combat] else np.zeros((0, 4), dtype=np.float32))
-            mode_losses = self.loss_sums[combat]
+            mode_index = int(combat)
             modes[name] = {
                 "unique_backward": dict(zip(OBJECTIVES, np.count_nonzero(rows, axis=0).tolist())),
                 "backward_exposures": dict(zip(OBJECTIVES, rows.sum(axis=0).tolist())),
                 "unique_applied": dict(zip(OBJECTIVES, np.count_nonzero(applied, axis=0).tolist())),
                 "applied_exposures": dict(zip(OBJECTIVES, applied.sum(axis=0).tolist())),
-                "weighted_loss_sums": dict(zip((*OBJECTIVES, "entropy_bonus"), mode_losses.tolist())),
+                "weighted_loss_sums": dict(zip(LOSS_TERMS, self.loss_sums[mode_index].tolist())),
+                "applied_weighted_loss_sums": dict(zip(LOSS_TERMS, self.applied_loss_sums[mode_index].tolist())),
                 "advantage_input": distribution(self.advantage[mask]),
                 "advantage_after_normalization": distribution(self.normalized_advantage[mask]),
                 "return": distribution(self.returns[mask]),
