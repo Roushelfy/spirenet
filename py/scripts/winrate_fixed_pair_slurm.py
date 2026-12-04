@@ -69,18 +69,28 @@ def check_runtime(root: Path, trainer: Path) -> None:
     if (command("git", "-C", str(trainer), "rev-parse", "HEAD") != expected["trainer_commit"]
             or sys.version != expected["python"] or str(torch.__version__) != expected["torch"]
             or torch.version.cuda != expected["torch_cuda_build"] or not torch.cuda.is_available()
-            or name != expected["gpu_name"] or int(memory) != expected["gpu_memory_mib"]
+            or name.removeprefix("NVIDIA ") != expected["gpu_name"].removeprefix("NVIDIA ")
+            or int(memory) != expected["gpu_memory_mib"]
             or driver != expected["gpu_driver"]):
         raise RuntimeError("Slurm runtime differs from the frozen hardware or Python environment")
 
 
-def advance(root: Path, project: Path, dry_run: bool) -> bool:
+def advance(root: Path, project: Path, dry_run: bool, amendment: Path | None = None) -> bool:
     plan, grid, panel = verify_registration(root)
     protocol_hash = digest(root / "protocol.json")
     ledger_path = root / "job-submissions.jsonl"
     ledger = [json.loads(line) for line in ledger_path.read_text().splitlines()] if ledger_path.exists() else []
     if any(row["protocol_sha256"] != protocol_hash for row in ledger):
         raise ValueError("Allocation ledger belongs to another registration")
+    amendment_digest = None
+    if amendment is not None:
+        runtime = read(amendment)
+        if runtime["protocol_sha256"] != protocol_hash:
+            raise ValueError("Runtime amendment belongs to another registration")
+        for record in (runtime["wrapper"], runtime["checker"]):
+            if digest(Path(record["path"])) != record["sha256"]:
+                raise ValueError("Runtime amendment wrapper or checker changed")
+        amendment_digest = digest(amendment)
     caps = plan["compute"]
     minutes, cpus = caps["wall_minutes_per_shard"], caps["cpus_per_gpu"]
     usage, recent = slurm_accounting(ledger, minutes * 60, cpus)
@@ -131,16 +141,22 @@ def advance(root: Path, project: Path, dry_run: bool) -> bool:
         trainer = Path(plan["trainer"]["path"])
         for relative in ("logs", "cache/cuda", "tmp"):
             (root / relative).mkdir(parents=True, exist_ok=True)
+        wrapper = str(trainer / "py/scripts/winrate_fixed_pair.sbatch")
+        launch_args = [str(root), str(project), sys.executable, str(trainer),
+                       digest(root / "registration.SHA256SUMS")]
+        if amendment is not None:
+            wrapper = runtime["wrapper"]["path"]
+            launch_args.extend((str(amendment), amendment_digest))
         job = command(
             "sbatch", "--parsable", "--partition=rtx-mid", "--gpus=1", f"--cpus-per-task={cpus}",
             f"--mem={caps['memory_per_task']}", f"--time={minutes}", "--job-name=spire-Cfixed-V",
             f"--array={','.join(map(str, selected))}", f"--output={root}/logs/validation-%A_%a.out",
-            f"--error={root}/logs/validation-%A_%a.err", str(trainer / "py/scripts/winrate_fixed_pair.sbatch"),
-            str(root), str(project), sys.executable, str(trainer), digest(root / "registration.SHA256SUMS"),
+            f"--error={root}/logs/validation-%A_%a.err", wrapper, *launch_args,
         ).split(";")[0]
         if not job.isdecimal():
             raise RuntimeError(f"Slurm returned an invalid array identifier {job!r}")
         record = {"job": job, "protocol_sha256": protocol_hash, "indices": selected,
+                  "runtime_amendment_sha256": amendment_digest,
                   "retries": {index: pending[index] for index in selected if pending[index]["allocation"]},
                   "submitted_utc": datetime.now(timezone.utc).isoformat()}
         with ledger_path.open("a") as stream:
@@ -159,6 +175,7 @@ def main() -> None:
     parser.add_argument("root", type=Path)
     parser.add_argument("project_or_trainer", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--runtime-amendment", type=Path)
     args = parser.parse_args()
     if args.action == "check-runtime":
         check_runtime(args.root, args.project_or_trainer)
@@ -167,7 +184,7 @@ def main() -> None:
     while True:
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            finished = advance(args.root, args.project_or_trainer, args.dry_run)
+            finished = advance(args.root, args.project_or_trainer, args.dry_run, args.runtime_amendment)
         if finished or args.action != "watch" or args.dry_run:
             return
         sleep(30)
