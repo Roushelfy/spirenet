@@ -51,7 +51,8 @@ def rollout(learner, gen, modes):
 
 def minibatch(learner, rb, *, blocked=frozenset(), stats=None):
     training = learner._tensors(rb)
-    diagnostics = ModeDiagnostics(learner.model, rb.in_combat, rb.advantages, training.adv, rb.returns)
+    diagnostics = ModeDiagnostics(learner.model, rb.in_combat, rb.advantages, training.adv, rb.returns,
+                                  teacher_policy=learner.policy_teacher is not None)
     stats = _Accum(learner.device) if stats is None else stats
     learner._minibatch(rb.samples, np.arange(len(rb)), None, training, stats, 0,
                        diagnostics=diagnostics, blocked_experts=blocked)

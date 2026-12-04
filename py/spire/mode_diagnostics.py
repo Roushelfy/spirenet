@@ -48,27 +48,36 @@ def norm(tensors: Sequence[Tensor]) -> float:
 
 class ModeDiagnostics:
     def __init__(self, model: nn.Module, in_combat: np.ndarray, advantage: np.ndarray,
-                 normalized_advantage: Tensor, returns: np.ndarray) -> None:
+                 normalized_advantage: Tensor, returns: np.ndarray, *, teacher_policy: bool = False) -> None:
         self.mode = in_combat
         self.advantage, self.normalized_advantage = advantage, normalized_advantage.detach().cpu().numpy()
         self.returns = returns
         self.parameters = parameter_partitions(model)
         self.owners = {id(p): name for name, params in self.parameters.items() for p in params}
         self.initial = {id(p): p.detach().clone() for params in self.parameters.values() for p in params}
-        self.backward = np.zeros((len(in_combat), len(OBJECTIVES)), dtype=np.int32)
+        self.teacher_policy = teacher_policy
+        self.objectives = (*OBJECTIVES, "teacher_policy") if teacher_policy else OBJECTIVES
+        self.loss_terms = (*LOSS_TERMS, "teacher_policy") if teacher_policy else LOSS_TERMS
+        self.backward = np.zeros((len(in_combat), len(self.objectives)), dtype=np.int32)
         self.applied = np.zeros_like(self.backward)
         self.value_only_backward = np.zeros(len(in_combat), dtype=np.int32)
         self.value_only_applied = np.zeros_like(self.value_only_backward)
         self.pending: list[tuple[np.ndarray, np.ndarray]] = []
         self.policy_stats: dict[bool, list[np.ndarray]] = {False: [], True: []}
-        self.loss_sums = np.zeros((2, len(LOSS_TERMS)), dtype=np.float64)
+        self.loss_sums = np.zeros((2, len(self.loss_terms)), dtype=np.float64)
         self.pending_loss_sums = np.zeros_like(self.loss_sums)
         self.applied_loss_sums = np.zeros_like(self.loss_sums)
         self.steps: list[dict] = []
 
     def micro(self, rows: np.ndarray, masks: Sequence[Tensor], statistics: Sequence[Tensor],
-              losses: Sequence[Tensor]) -> None:
+              losses: Sequence[Tensor], *, teacher_kl: Tensor | None = None,
+              teacher_rows: Tensor | None = None) -> None:
         """Record one completed backward micro-batch using the original rollout row IDs."""
+        if self.teacher_policy:
+            assert teacher_kl is not None and teacher_rows is not None
+            masks = (*masks, masks[0])
+            statistics = (*statistics, teacher_kl)
+            losses = (*losses, teacher_rows)
         mask = torch.stack(tuple(masks), dim=1).detach().cpu().numpy().astype(bool)
         stats = torch.stack(tuple(statistics), dim=1).detach().float().cpu().numpy()
         contributions = torch.stack(tuple(losses), dim=1).detach().float().cpu().numpy()
@@ -124,21 +133,21 @@ class ModeDiagnostics:
             rows = self.backward[mask]
             applied = self.applied[mask]
             statistics = (np.concatenate(self.policy_stats[combat])
-                          if self.policy_stats[combat] else np.zeros((0, 4), dtype=np.float32))
+                          if self.policy_stats[combat] else np.zeros((0, 4 + self.teacher_policy), dtype=np.float32))
             mode_index = int(combat)
             modes[name] = {
-                "unique_backward": dict(zip(OBJECTIVES, np.count_nonzero(rows, axis=0).tolist())),
-                "backward_exposures": dict(zip(OBJECTIVES, rows.sum(axis=0).tolist())),
-                "unique_applied": dict(zip(OBJECTIVES, np.count_nonzero(applied, axis=0).tolist())),
-                "applied_exposures": dict(zip(OBJECTIVES, applied.sum(axis=0).tolist())),
+                "unique_backward": dict(zip(self.objectives, np.count_nonzero(rows, axis=0).tolist())),
+                "backward_exposures": dict(zip(self.objectives, rows.sum(axis=0).tolist())),
+                "unique_applied": dict(zip(self.objectives, np.count_nonzero(applied, axis=0).tolist())),
+                "applied_exposures": dict(zip(self.objectives, applied.sum(axis=0).tolist())),
                 "value_only": {
                     "unique_backward": int(np.count_nonzero(self.value_only_backward[mask])),
                     "backward_exposures": int(self.value_only_backward[mask].sum()),
                     "unique_applied": int(np.count_nonzero(self.value_only_applied[mask])),
                     "applied_exposures": int(self.value_only_applied[mask].sum()),
                 },
-                "weighted_loss_sums": dict(zip(LOSS_TERMS, self.loss_sums[mode_index].tolist())),
-                "applied_weighted_loss_sums": dict(zip(LOSS_TERMS, self.applied_loss_sums[mode_index].tolist())),
+                "weighted_loss_sums": dict(zip(self.loss_terms, self.loss_sums[mode_index].tolist())),
+                "applied_weighted_loss_sums": dict(zip(self.loss_terms, self.applied_loss_sums[mode_index].tolist())),
                 "advantage_input": distribution(self.advantage[mask]),
                 "advantage_after_normalization": distribution(self.normalized_advantage[mask]),
                 "return": distribution(self.returns[mask]),
@@ -147,6 +156,8 @@ class ModeDiagnostics:
                 "clip_rate": float(statistics[:, 2].mean()) if len(statistics) else None,
                 "behavior_entropy": distribution(statistics[:, 3]),
             }
+            if self.teacher_policy:
+                modes[name]["teacher_policy_kl"] = distribution(statistics[:, 4])
         partitions = {name: {
             "optimizer_steps": sum(name in step["accepted_experts"] if step["accepted_experts"] is not None
                                    else bool(step["applied_lrs"][name]) for step in self.steps),

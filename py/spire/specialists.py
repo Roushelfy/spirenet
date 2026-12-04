@@ -87,23 +87,32 @@ class RoutedSpireNet(nn.Module):
         return np.fromiter((bool(s.raw[0, mode_slot]) for s in samples), bool, len(samples))
 
     def forward_samples(self, tokenizer: Tokenizer, samples: Sequence[Sample],
-                        device: torch.device) -> dict[str, Tensor]:
+                        device: torch.device, *, teacher: nn.Module | None = None) -> dict[str, Tensor]:
         """Collate only the selected expert's rows, then restore the original batch order."""
         combat = self.combat_rows(tokenizer, samples)
         rows, outputs = [], []
         for name, mask in (("combat", combat), ("macro", ~combat)):
             selected = np.flatnonzero(mask)
             if len(selected):
-                batch = tokenizer.collate([samples[i] for i in selected])
+                batch = {k: v.to(device, non_blocking=True)
+                         for k, v in tokenizer.collate([samples[i] for i in selected]).items()}
                 rows.append(selected)
-                outputs.append(self.experts[name]({k: v.to(device, non_blocking=True) for k, v in batch.items()}))
+                out = self.experts[name](batch)
+                if teacher is not None:
+                    with torch.no_grad():
+                        out["teacher_logits"] = teacher(batch)["logits"]
+                    if out["teacher_logits"].shape != out["logits"].shape:
+                        raise ValueError("teacher must score the same public action rows as each expert")
+                outputs.append(out)
         if len(outputs) == 1:
             return outputs[0]
         restore = torch.as_tensor(np.argsort(np.concatenate(rows)), device=device)
         actions = max(out["logits"].shape[1] for out in outputs)
+        logit_keys = ("logits", "teacher_logits") if teacher is not None else ("logits",)
         for out in outputs:
-            logits = out["logits"]
-            out["logits"] = F.pad(logits, (0, actions - logits.shape[1]), value=-torch.inf)
+            for key in logit_keys:
+                logits = out[key]
+                out[key] = F.pad(logits, (0, actions - logits.shape[1]), value=-torch.inf)
         return {key: torch.cat([out[key] for out in outputs]).index_select(0, restore) for key in outputs[0]}
 
 

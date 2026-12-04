@@ -428,6 +428,8 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
     cfg = build(TrainConfig, raw)
     if cfg.ppo.combat_expert_lr_mult != 1.0 and not cfg.combat_macro_experts:
         raise ValueError("ppo.combat_expert_lr_mult requires combat_macro_experts")
+    if cfg.ppo.policy_teacher and not cfg.combat_macro_experts:
+        raise ValueError("ppo.policy_teacher requires combat_macro_experts")
     check_forecast_flags(cfg)
     check_practice(cfg)
     check_constructed(cfg)
@@ -774,6 +776,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
     if cfg.ppo.combat_expert_lr_mult == 1.0:
         del d["ppo"]["combat_expert_lr_mult"]
+    if not cfg.ppo.policy_teacher:
+        del d["ppo"]["policy_teacher"], d["ppo"]["policy_teacher_coef"]
     if not cfg.learner.mode_diagnostics:
         del d["learner"]["mode_diagnostics"]
     if not cfg.initialize_ema:
@@ -1557,8 +1561,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     if ls.compile:
         import torch._dynamo as dynamo
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
-    teacher, teacher_sha256 = (load_teacher(ppo.kickstart.teacher, tok, catalog, cfg.model.config())
-                               if ppo.kickstart.on else (None, ""))
+    teacher_path = ppo.kickstart.teacher or ppo.policy_teacher
+    teacher, teacher_sha256 = (load_teacher(teacher_path, tok, catalog, cfg.model.config())
+                               if teacher_path else (None, ""))
     learner = Learner(net, tok, ppo, device=device,
                       size_fn=lambda s: tok.config.bucket(s.n_tokens),
                       publisher=FileWeightPublisher(run_dir / "weights", keep=3), fast=ls.fast,
@@ -1573,6 +1578,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
                       plan_k=plan_lib.k if plan_lib is not None else 0)
+    del teacher
     ckpt = run_dir / "ckpt" / "latest.pt"
     src = Path(cfg.resume_from) if cfg.resume_from else ckpt
     if resume and cfg.resume_from and not src.exists():
@@ -2413,7 +2419,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "sample_counts_by_kind", "sample_share_by_kind", "mode_samples", "optimization_modes",
             "time_prep", "time_train", "samples_per_s", "wait_s", "ring", "ring_samples", "ring_modes", "transfer", "cuda_mem_mb",
             "early_stop", "epochs_done", "lag_s", "fast_path", "stepper", "advice", "taste", "calc_gate", "ahead_gate",
-            "kickstart",
+            "kickstart", "policy_teacher",
             "beh_temp_mean", "entropy_beh_combat", "entropy_base_combat", "combat_policy_samples", "rules", "critic",
             "pipeline", "prep_wait_s", "handoff_wait_s", "dual", "cuda_mem_mb_replica", "cuda_mem_mb_replicas", "gc", "acting_weights",
             "conf_keep", "conf_tau", "conf_taken", "conf_dropped", "kept", "conf_share_by_kind",
@@ -2897,7 +2903,7 @@ def main(argv: list[str] | None = None) -> int:
                 or cfg.learner.fast or cfg.learner.cuda_graphs or cfg.learner.compile
                 or cfg.learner.pipeline_prepare or cfg.learner.replica_device or cfg.ppo.critic is not None
                 or cfg.model.config().critic is not None or cfg.ppo.kickstart.on or cfg.ppo.exit_coef > 0):
-            ap.error("combat_macro_experts requires eager public learner updates with no replicas, critic, teacher or ExIt")
+            ap.error("combat_macro_experts requires eager public learner updates without replicas, critic, kickstart or ExIt")
     if a.migrate_public_history:
         if not a.resume or not cfg.tokenizer.public_history:
             ap.error("--migrate-public-history needs --resume and tokenizer.public_history=true")

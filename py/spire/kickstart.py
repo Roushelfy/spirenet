@@ -132,12 +132,8 @@ def refade_after_resume(saved: KickstartConfig, cfg: KickstartConfig, u: int, re
     return (u, fade_factor(saved, u - 1, release, refade))
 
 
-def kick_terms(s_logits: Tensor, s_value: Tensor, t_logits: Tensor, t_value: Tensor,
-               eps: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
-    """Per step: KL(pi_T' || pi_S) in nats over the student's legal rows, (V_S - V_T)^2 and whether the two arg-max
-    rows agree. ``eps`` (per step, or None = 0 everywhere): pi_T' = (1 - eps) pi_T + eps uniform over the step's legal
-    rows on steps with eps > 0 and more than one legal row, else pi_T. A step with one legal row has KL exactly 0;
-    illegal rows contribute nothing."""
+def policy_teacher_kl(s_logits: Tensor, t_logits: Tensor, eps: Tensor | None = None) -> tuple[Tensor, Tensor]:
+    """Per-row teacher-to-student KL and greedy agreement on the student's legal support."""
     legal = torch.isfinite(s_logits)
     ls = legal_uniform_log_probs(s_logits)  # illegal rows 0
     t_masked = t_logits.masked_fill(~legal, float("-inf"))
@@ -148,8 +144,15 @@ def kick_terms(s_logits: Tensor, s_value: Tensor, t_logits: Tensor, t_value: Ten
         smoothed = torch.logaddexp(lt + torch.log1p(-e), torch.log(e) - torch.log(n.to(lt.dtype)))
         lt = torch.where(legal & (e > 0) & (n > 1), smoothed, lt)
     kl = (torch.where(legal, lt.exp(), 0.0) * (lt - ls)).sum(-1)
-    dv2 = (s_value - t_value).square()
     agree = s_logits.argmax(-1) == t_masked.argmax(-1)
+    return kl, agree
+
+
+def kick_terms(s_logits: Tensor, s_value: Tensor, t_logits: Tensor, t_value: Tensor,
+               eps: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
+    """Per-step teacher-to-student KL, squared value difference and greedy action agreement."""
+    kl, agree = policy_teacher_kl(s_logits, t_logits, eps)
+    dv2 = (s_value - t_value).square()
     return kl, dv2, agree
 
 

@@ -72,7 +72,7 @@ from .calc_migration import migrate_calc_optimizer, migrate_calc_weights
 from .inputs2_migration import config_before, migrate_inputs2_optimizer, migrate_inputs2_weights
 from .forecast_migration import migrate_forecast_optimizer, migrate_forecast_weights
 from .kickstart import (A_ERR, A_ERR2, A_LOSS, A_RET, A_RET2, N_ACC, KickstartConfig, coefficients, distil_sums,
-                        kick_loss, refade_after_resume, smooth_table, teacher_active)
+                        kick_loss, policy_teacher_kl, refade_after_resume, smooth_table, teacher_active)
 from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .specialists import ExpertOptimizers, RoutedSpireNet
@@ -151,6 +151,9 @@ class PPOConfig:
     plans: PlanConfig = field(default_factory=PlanConfig)
     # distillation toward a frozen teacher checkpoint that fades out (spire.kickstart); teacher "" = off
     kickstart: KickstartConfig = field(default_factory=KickstartConfig)
+    # Routed eager learner only: fixed KL(teacher || student) on the PPO policy rows.
+    policy_teacher: str = ""
+    policy_teacher_coef: float = 0.0
     # spire.rules: the removal teach term while tokenizer.rules_mode is "teach" / "free" (unused in "mask")
     rules: RulesConfig = field(default_factory=RulesConfig)
     # behaviour temperature of combat steps (spire.temperature): the actor samples softmax(z / T) in fights and stores
@@ -207,6 +210,12 @@ class PPOConfig:
             raise ValueError(f"unknown expert_update_control: {self.expert_update_control}")
         if self.expert_update_control == "expert-kl-lr" and self.kl_lr_target is None:
             raise ValueError("expert-kl-lr requires kl_lr_target")
+        if not math.isfinite(self.policy_teacher_coef) or self.policy_teacher_coef < 0.0:
+            raise ValueError("policy_teacher_coef must be finite and nonnegative")
+        if self.policy_teacher_coef and not self.policy_teacher:
+            raise ValueError("a positive policy_teacher_coef requires a policy_teacher checkpoint")
+        if self.policy_teacher and self.kickstart.on:
+            raise ValueError("policy_teacher and kickstart are separate training settings")
         parse_advice(self.advice)  # unknown kinds / habits / bad numbers fail here, names at the vocab (Advisor)
         assert not self.taste.on or not (self.recompute_values or self.decoupled_clip_anchor), \
             "taste: recompute_values and decoupled_clip_anchor re-derive the behaviour log-prob; both must be off"
@@ -294,6 +303,8 @@ class PPOConfig:
             del d["combat_expert_lr_mult"]
         if self.expert_update_control == "global":
             del d["expert_update_control"]
+        if not self.policy_teacher:
+            del d["policy_teacher"], d["policy_teacher_coef"]
         if self.critic is None:  # a learner without the critic has the config of tree p4
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
@@ -812,10 +823,17 @@ class Learner:
         (``self.ema``, on ``device``); the optimizer trains ``self.model`` either way. ``confident_keep`` /
         ``confident_tau`` / ``confident_seed`` (notes/next/round21-1121.md): a taken sample whose behaviour probability
         exp(logp_b) is >= tau goes into the minibatches with probability keep (:meth:`_kept_rows`); keep 1 = all."""
-        assert cfg.kickstart.on == (teacher is not None), "a teacher iff ppo.kickstart is on"
-        if mode_diagnostics and (fast or graphs or compile_model or replica_device or teacher is not None
+        assert (cfg.kickstart.on or bool(cfg.policy_teacher)) == (teacher is not None), \
+            "a teacher iff ppo.kickstart is on or ppo.policy_teacher is set"
+        if cfg.policy_teacher and not isinstance(model, RoutedSpireNet):
+            raise ValueError("policy_teacher requires the independent combat and macro experts")
+        if cfg.policy_teacher and isinstance(model, RoutedSpireNet) and any(
+            teacher is expert for expert in model.experts.values()
+        ):
+            raise ValueError("policy_teacher must be separate from both student experts")
+        if mode_diagnostics and (fast or graphs or compile_model or replica_device or cfg.kickstart.on
                                  or cfg.critic is not None or cfg.exit_coef > 0 or cfg.taste.on or cfg.plans.commit_on):
-            raise ValueError("mode diagnostics require the eager public PPO path without teacher or action mixtures")
+            raise ValueError("mode diagnostics require eager public PPO without kickstart or action mixtures")
         self.mode_diagnostics = mode_diagnostics
         assert acting_weights in ("online", "ema"), f"acting_weights {acting_weights!r}: 'online' or 'ema'"
         self.acting_weights = acting_weights
@@ -994,7 +1012,10 @@ class Learner:
             "kickstart fade_updates needs the release file's path"
         self.distil = ks.on and ks.phase == 0
         self.teacher_sha256 = teacher_sha256
-        self.teacher = None if teacher is None else teacher.to(self.device).eval().requires_grad_(False)
+        if teacher is not None:
+            teacher = teacher.to(self.device).eval().requires_grad_(False)
+        self.teacher = teacher if ks.on else None
+        self.policy_teacher = teacher if cfg.policy_teacher_coef > 0.0 else None
         self._kick_coef = (0.0, 0.0)
         self._kick_acc = torch.zeros(N_ACC, device=self.device)
         self._smooth = smooth_table(ks, self.device)
@@ -1054,9 +1075,9 @@ class Learner:
         """``teacher``: also its logits / value on the same collated batch (``teacher_logits`` / ``teacher_value``);
         ``crit`` (the samples' CRIT rows): ``forward_critic`` instead of ``forward`` (``vc``, ``win_logit_c``)."""
         if isinstance(model, RoutedSpireNet):
-            assert isinstance(self.tokenizer, Tokenizer) and teacher is None and crit is None
+            assert isinstance(self.tokenizer, Tokenizer) and crit is None
             with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
-                out = model.forward_samples(self.tokenizer, samples, self.device)
+                out = model.forward_samples(self.tokenizer, samples, self.device, teacher=teacher)
             actions = out["logits"].shape[1]
             if self.cfg.exploration_choice_uniform:
                 out["choice_keys"] = torch.as_tensor(sample_choice_keys(
@@ -1319,7 +1340,7 @@ class Learner:
                 modes = (self.model.combat_rows(self.tokenizer, rb.samples)
                          if isinstance(self.model, RoutedSpireNet) else rb.in_combat)
                 diagnostics = ModeDiagnostics(self.model, modes, self._policy_advantages(rb, actual_pb),
-                                              tens.adv, rb.returns)
+                                              tens.adv, rb.returns, teacher_policy=self.policy_teacher is not None)
                 diagnostic_inputs = self._mode_inputs(rb, modes, rows, pol_keep)
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
@@ -1361,6 +1382,8 @@ class Learner:
             metrics.update(exit_metrics)
         if cfg.kickstart.on:
             metrics["kickstart"] = self._kick_end()
+        if cfg.policy_teacher:
+            metrics["policy_teacher"] = {"sha256": self.teacher_sha256, "coefficient": cfg.policy_teacher_coef}
         if self.rules_mode != "mask":
             assert self._rules_acc is not None
             metrics["rules"] = rules_mod.row_metrics(self.rules_mode, self._rules_coef, self._rules_acc.tolist())
@@ -2298,7 +2321,8 @@ class Learner:
         ok = True
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
-            out = self._forward(self.model, [samples[k] for k in micro], self.teacher,
+            teacher = self.policy_teacher if self.policy_teacher is not None else self.teacher
+            out = self._forward(self.model, [samples[k] for k in micro], teacher,
                                 None if crit is None else crit[micro])
             logits = out["logits"]
             legal = torch.isfinite(logits)
@@ -2378,6 +2402,18 @@ class Learner:
             if self.teacher is not None:
                 loss = loss + kick_loss(out, pmf, torch.ones_like(pmf), den["pol"], den["all"], *self._kick_coef,
                                         self._kick_acc, None if self._smooth is None else self._smooth[T.kinds[i]])
+            teacher_kl = teacher_rows = None
+            if self.policy_teacher is not None:
+                teacher_logits = out["teacher_logits"]
+                teacher_padding, padding = torch.isneginf(teacher_logits), torch.isneginf(logits)
+                if not torch.equal(teacher_padding, padding):
+                    raise ValueError("policy teacher and student disagree on the legal action mask")
+                if not bool(((torch.isfinite(teacher_logits) & legal) | padding).all()):
+                    ok = False
+                    break
+                teacher_kl, _ = policy_teacher_kl(logits.float(), teacher_logits.float())
+                teacher_rows = torch.where(pm, teacher_kl, 0.0) * (cfg.policy_teacher_coef / den["pol"])
+                loss = loss + teacher_rows.sum()
             if self.distil:
                 distil_sums(v, ret, torch.ones_like(pmf), loss, self._kick_acc)
             if self._rules_coef_dev is not None:  # spire.rules: the removal teach term
@@ -2428,6 +2464,7 @@ class Learner:
                          cfg.aux_win * win_rows / den["win"], cfg.aux_floors * floor_rows / den["floors"],
                          cfg.aux_hp * hp_rows / den["hp"], removal_rows,
                          (ent_n if cfg.ent_normalize else ent) * T.ent_coef[i] * pmf / den["pol"]),
+                        teacher_kl=teacher_kl, teacher_rows=teacher_rows,
                     )
                 if T.combat is not None:
                     cm = T.combat[i].float() * pmf
@@ -2875,6 +2912,8 @@ class Learner:
                                      "release_update": self.kick_release}
             if self.kick_refade is not None:  # tree p7: the second fade of a lowered floor
                 counters["kickstart"]["refade"] = list(self.kick_refade)
+        if self.cfg.policy_teacher:
+            counters["policy_teacher_sha256"] = self.teacher_sha256
         if self.rules_mode != "mask":  # spire.rules: the mode and the first update in "free" (None = not yet)
             counters["rules"] = {"mode": self.rules_mode, "free_first_update": self.rules_free_first}
         if self.critic_cfg is not None:  # the tower's start, the one-way switch and the switch window (contract 5)
@@ -2953,6 +2992,8 @@ class Learner:
         saved_plans = PlanConfig(**saved.pop("plans")) if "plans" in saved else PlanConfig()  # pre-plans checkpoints
         saved_cfg = PPOConfig(**saved, gae=saved_gae, taste=saved_taste, kickstart=saved_kick, rules=saved_rules,
                               plans=saved_plans)
+        if saved_cfg.policy_teacher and ck["counters"].get("policy_teacher_sha256") != self.teacher_sha256:
+            raise ValueError(f"{path}: the policy teacher checkpoint identity changed")
         compared = saved_cfg
         if saved_kick.on and self.cfg.kickstart.on and saved_kick.phase == 1 and \
                 saved_kick.floor != self.cfg.kickstart.floor:

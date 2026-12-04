@@ -21,4 +21,14 @@ Each published file carries one pair version and both expert EMA clocks. Learner
 
 Actor reports count generated decisions by public mode and record tracked trajectory drops by reason and mode. Learner and checkpoint reports include the ring's received, accepted, stale-dropped, capacity-dropped and queued counts for the current process lifetime. Learner admission reports confidence-filtered rows separately from rows admitted with an older pair version. The value-only ledger counts backward and applied exposures for rows with a value objective and without a policy objective.
 
+## Frozen A0 policy teacher
+
+The eager C learner supports `ppo.policy_teacher`, a fixed teacher checkpoint loaded from its EMA weights, and `ppo.policy_teacher_coef`, a fixed coefficient for the policy KL. Use the same frozen A0 path in C-T0 and C-T05 with coefficients `0.0` and `0.05`. The zero-coefficient control verifies the teacher identity and runs the original optimizer update without a teacher forward.
+
+With a positive coefficient, the teacher is evaluated on the exact collated public rows seen by each selected expert. Both sets of logits are padded and restored in the same order, and a legal-mask mismatch aborts the update. The loss adds `coef * KL(teacher || student)` over valid PPO policy rows using the original whole-minibatch policy denominator. The teacher supplies neither actions nor values. EMA acting, confidence thinning, reward, GAE and the optimizer settings can stay matched with the preceding C run. C-T05 needs its own throughput reading before formal allocation.
+
+The mode ledger records raw teacher KL, weighted KL sums and teacher-policy exposures. Applied rows follow the same accepted-expert decision as PPO and EMA. The counters store the frozen teacher checkpoint hash, and resume verifies that identity. Tests cover zero-coefficient parity, padded mixed-mode batches, mask mismatch, blocked expert state, frozen teacher tensors and resume.
+
+The first teacher experiment remains conditional on the wave decision and a registered matched allocation. A code or replay validation yields no complete-run treatment comparison.
+
 The implementation follows the [C specialist improvement plan](https://github.com/Roushelfy/spire-advisor/blob/c94691e27893faef3cc8a004540dcd6696b3917d/docs/experiments/c-specialist-improvement-plan.md).
