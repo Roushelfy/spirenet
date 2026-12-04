@@ -28,8 +28,12 @@ def verified_milestone(root: Path, recipe: dict, seed: int, milestone: dict) -> 
     label = milestone["id"]
     checkpoint_path = run/"ckpt"/f"{label}.pt"
     record = read(checkpoint_path.with_suffix(".json"))
+    initial_updates = milestone.get("initial_updates", 0)
+    observed_updates = record["updates"] - initial_updates
     if (record["decisions"] != milestone["decisions"] or record["checkpoint"] != str(checkpoint_path)
-            or record["updates"] < 1 or record["mode_diagnostic_updates"] != record["updates"]
+            or initial_updates < 0 or record.get("initial_updates", 0) != initial_updates
+            or observed_updates < 1 or record["mode_diagnostic_updates"] != observed_updates
+            or ("initial_updates" in milestone and record["learner_update_rows"] != observed_updates)
             or record["sha256"] != digest(checkpoint_path)):
         raise ValueError(f"{checkpoint_path} has incomplete or inconsistent receipts")
     return {k:record[k] for k in ("checkpoint","sha256","version","decisions","updates","samples_seen")} | {

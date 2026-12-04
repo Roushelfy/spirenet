@@ -20,7 +20,9 @@ def read_json(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-def verify(run: Path, label: str, target: int, *, freeze: bool) -> dict:
+def verify(run: Path, label: str, target: int, *, freeze: bool, initial_updates: int | None = None) -> dict:
+    if initial_updates is not None and initial_updates < 0:
+        raise ValueError("initial_updates must be nonnegative")
     folder = run/"ckpt"
     manifest = folder/f"{label}.json"
     checkpoint = folder/f"{label}.pt"
@@ -28,6 +30,8 @@ def verify(run: Path, label: str, target: int, *, freeze: bool) -> dict:
         recorded = read_json(manifest)
         if recorded["decisions"] != target or recorded["sha256"] != digest(checkpoint):
             raise ValueError(f"{checkpoint} differs from its milestone manifest")
+        if recorded.get("initial_updates", 0) != (initial_updates or 0):
+            raise ValueError(f"{checkpoint} differs from its registered initial update count")
         return recorded
     if not freeze:
         raise FileNotFoundError(manifest)
@@ -51,6 +55,10 @@ def verify(run: Path, label: str, target: int, *, freeze: bool) -> dict:
                for tensor in saved[name].values() if tensor.is_floating_point()):
         raise ValueError(f"{latest} contains non-finite weights")
     learner = [row for row in events if row["kind"] == "learner"]
+    if initial_updates is not None:
+        expected = range(initial_updates + 1, counters["updates"] + 1)
+        if not expected or [row["updates"] for row in learner] != list(expected):
+            raise ValueError(f"{run} has incomplete updates since the registered initial checkpoint")
     for row in learner:
         if row.get("nonfinite_skipped", 0) or row.get("illegal_chosen", 0):
             raise ValueError(f"{run} has a non-finite optimizer step or an illegal action at update {row['updates']}")
@@ -74,6 +82,8 @@ def verify(run: Path, label: str, target: int, *, freeze: bool) -> dict:
         "learner_update_rows":len(learner),"training_events":len(events),
         "mode_diagnostic_updates":sum(bool(row.get("optimization_modes")) for row in learner),
     }
+    if initial_updates is not None:
+        record["initial_updates"] = initial_updates
     staging = manifest.with_suffix(".json.tmp")
     staging.write_text(json.dumps(record, indent=2)+"\n")
     staging.replace(manifest)
@@ -86,9 +96,10 @@ def main() -> None:
     parser.add_argument("label")
     parser.add_argument("target", type=int)
     parser.add_argument("--freeze", action="store_true")
+    parser.add_argument("--initial-updates", type=int, help="registered learner update count of the starting checkpoint")
     args = parser.parse_args()
     torch.set_num_threads(2)
-    print(json.dumps(verify(args.run, args.label, args.target, freeze=args.freeze)))
+    print(json.dumps(verify(args.run, args.label, args.target, freeze=args.freeze, initial_updates=args.initial_updates)))
 
 
 if __name__ == "__main__":

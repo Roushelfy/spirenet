@@ -29,6 +29,8 @@ With a positive coefficient, the teacher is evaluated on the exact collated publ
 
 The mode ledger records raw teacher KL, weighted KL sums and teacher-policy exposures. Applied rows follow the same accepted-expert decision as PPO and EMA. The counters store the frozen teacher checkpoint hash, and resume verifies that identity. Tests cover zero-coefficient parity, padded mixed-mode batches, mask mismatch, blocked expert state, frozen teacher tensors and resume.
 
+A new teacher run counts its own environment decisions while inheriting the parent checkpoint's learner update count. Register that count as `initial_updates` on the milestone and pass the same count with `--initial-updates` when freezing it. The receipt must account for every update since the parent checkpoint and include mode diagnostics for every one of those updates before scoring.
+
 The first teacher experiment remains conditional on the wave decision and a registered matched allocation. A code or replay validation yields no complete-run treatment comparison.
 
 The implementation follows the [C specialist improvement plan](https://github.com/Roushelfy/spire-advisor/blob/c94691e27893faef3cc8a004540dcd6696b3917d/docs/experiments/c-specialist-improvement-plan.md).
