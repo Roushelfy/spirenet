@@ -132,12 +132,78 @@ def retry_compute(phases: list[Path], scheduled_shards: int) -> dict:
     }
 
 
+def replication_handoff(study: Path, selection: dict) -> dict:
+    p4 = study/"p4"
+    seeds = [42001,42002,42003,42004,42005]
+    if selection["training_seeds"] != seeds:
+        raise ValueError("five distinct training seeds are required for frozen selection")
+    trends_path = p4/"milestone-trends.json"
+    trends = read(trends_path)
+    evidence = {}
+    protocols = {}
+    for phase in ("p3","p4"):
+        root = study/phase
+        protocol_path = root/"protocol.json"
+        protocol = read(protocol_path)
+        protocols[phase] = protocol
+        account_path = root/"resource-audit/phase-accounting.json"
+        account = read(account_path)["runs"]
+        expected_runs = {f"{recipe['id']}-{seed}" for recipe in protocol["recipes"]
+                         for seed in protocol["training_seeds"]}
+        check = trends["checks"][phase.upper()]
+        if (trends["protocol_sha256"][phase.upper()] != digest(protocol_path)
+                or check["accounting_sha256"] != digest(account_path)
+                or set(check["runs"]) != expected_runs or set(account) != expected_runs):
+            raise ValueError(f"{phase} exposure diagnostics do not match its registered runs")
+        for run, stats in check["runs"].items():
+            segments = account[run]
+            updates = sum(segment["learner_updates"] for segment in segments)
+            if (sum(segment["decisions"] for segment in segments) != 2_000_000 or updates < 1
+                    or stats["learner_rows"] != updates or stats["learner_updates_with_mode_metrics"] != updates
+                    or stats["illegal_actions"] or stats["nonfinite_updates"]):
+                raise ValueError(f"{run} has incomplete or unstable exact-budget accounting")
+        evidence[str(account_path)] = check["accounting_sha256"]
+
+    recipes = {row["id"]:row for row in protocols["p4"]["recipes"]}
+    ranking = selection["ranking"]
+    if len(ranking) != len(recipes) or {row["recipe"] for row in ranking} != recipes.keys():
+        raise ValueError("replication selection does not cover the registered finalists")
+    for row in ranking:
+        if sorted(entry["training_seed"] for entry in row["selected_checkpoints"]) != seeds:
+            raise ValueError(f"{row['recipe']} does not have five distinct ranked checkpoints")
+    name = selection["challenger"]["recipe"]
+    if selection["challenger"] != ranking[0]["fixed_checkpoint"] or name != ranking[0]["recipe"]:
+        raise ValueError("the frozen challenger is not the leading replicated recipe")
+    control = recipes[name]["matched_control"]
+    diagnostic = trends["recipes"][name]
+    paired_seeds = diagnostic["control_comparison_seeds"]
+    expected_controls = sorted(seed for protocol in protocols.values() for seed in protocol["training_seeds"]
+                               if any(recipe["id"]==control for recipe in protocol["recipes"]))
+    if (diagnostic["training_seeds"] != seeds or diagnostic["matched_control"] != control
+            or paired_seeds != expected_controls):
+        raise ValueError("late-budget diagnostics use different training seed or control assignments")
+    if paired_seeds == seeds:
+        raise ValueError("review the registered 5M continuation option before freezing confirmation")
+    late, = [row for row in diagnostic["comparisons"]
+              if (row["from_decisions"],row["to_decisions"]) == (1_000_000,2_000_000)]
+    for path in (trends_path,p4/"REPORT.md",p4/"figures/learning-curves-evidence.json",
+                 p4/"resource-audit/allocated-slurm-final.psv"):
+        evidence[str(path)] = digest(path)
+    return {
+        "replicated_recipes":list(recipes),"training_seeds":seeds,"challenger":name,
+        "matched_training_control":control,"matched_control_comparison_seeds":paired_seeds,
+        "late_screening_change":late,
+        "longer_budget_disposition":"Retain the 2M selection budget. The registered matched control has "
+                                   "development evidence on fewer than five training seeds.",
+        "evidence_sha256":evidence,
+    }
+
+
 def build_plan(study: Path) -> tuple[dict,dict,dict]:
     p3,p4=study/"p3",study/"p4"
     selection_path=p4/"selection.json"
     selection=read(selection_path)
-    if selection["training_seeds"] != [42001,42002,42003,42004,42005]:
-        raise ValueError("five distinct training seeds are required for frozen selection")
+    handoff=replication_handoff(study,selection)
     registry=read(study/"panel-registration.json")["panels"]
     reserve=load_panel(registry["confirmation-reserve"])
     excluded=check_exclusion(study,reserve["seeds"],[study/"p2",p3,p4])
@@ -176,6 +242,7 @@ def build_plan(study: Path) -> tuple[dict,dict,dict]:
         "phase":"P5","training_seeds":selection["training_seeds"],"game_version":"v0.114.0",
         "lineup":"IRONCLAD","ascension":10,"reset_flags":15131,
         "selected_checkpoint_selection_sha256":digest(selection_path),
+        "replication_handoff":handoff,
         "ranking_panel":rank_panel,"ranking_evidence":{role:row["result_receipts"] for role,row in zip(labels,records,strict=True)},
         "panel_reserve":registry["confirmation-reserve"],"fixed_n":sample_n,"panel_slice":[0,sample_n],
         "reserve_extension":{"additional_seeds":extension_size,
@@ -221,6 +288,11 @@ def register(study: Path) -> None:
     # Each worker verifies its own checkpoint. Check the complete selected set at launch and
     # final scoring so parallel workers do not all reread every large checkpoint.
     files=[path for path in files if path not in checkpoints]
+    for name, sha in plan["replication_handoff"]["evidence_sha256"].items():
+        path=Path(name)
+        if digest(path)!=sha:
+            raise ValueError(f"{path} changed since the replication handoff")
+        files.append(path)
     files.extend([p4/"selection.json",panel_path,root/"protocol.json",root/"panel-exclusions.json"])
     checkpoint_manifest=root/"checkpoint-inputs.SHA256SUMS"
     checkpoint_manifest.write_text("".join(f"{sha}  {path}\n" for path,sha in sorted(checkpoints.items())))
