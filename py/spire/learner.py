@@ -125,6 +125,7 @@ class PPOConfig:
     # optimiser
     lr: float = 3e-4
     combat_expert_lr_mult: float = 1.0  # RoutedSpireNet only; scales every combat AdamW group
+    expert_update_control: Literal["global", "expert-kl-lr", "expert-clip"] = "global"
     lr_schedule: Literal["constant", "linear", "cosine"] = "constant"
     warmup_updates: int = 0
     total_updates: int = 0  # horizon of the linear / cosine decay
@@ -202,6 +203,10 @@ class PPOConfig:
             raise ValueError("combat_expert_lr_mult must be finite and positive")
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
             "kl_lr_target must be finite and positive"
+        if self.expert_update_control not in {"global", "expert-kl-lr", "expert-clip"}:
+            raise ValueError(f"unknown expert_update_control: {self.expert_update_control}")
+        if self.expert_update_control == "expert-kl-lr" and self.kl_lr_target is None:
+            raise ValueError("expert-kl-lr requires kl_lr_target")
         parse_advice(self.advice)  # unknown kinds / habits / bad numbers fail here, names at the vocab (Advisor)
         assert not self.taste.on or not (self.recompute_values or self.decoupled_clip_anchor), \
             "taste: recompute_values and decoupled_clip_anchor re-derive the behaviour log-prob; both must be off"
@@ -287,6 +292,8 @@ class PPOConfig:
         d = asdict(self)
         if self.combat_expert_lr_mult == 1.0:
             del d["combat_expert_lr_mult"]
+        if self.expert_update_control == "global":
+            del d["expert_update_control"]
         if self.critic is None:  # a learner without the critic has the config of tree p4
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
@@ -707,6 +714,7 @@ class _Tensors:
     # (IN_COMBAT and kind COMBAT / CARD_SELECT, for entropy_beh_combat); None only in tensors built by hand (tests)
     beh_temp: Tensor | None = field(default=None, kw_only=True)
     combat: Tensor | None = field(default=None, kw_only=True)
+    routed_in_combat: Tensor | None = field(default=None, kw_only=True)
     pot_eps: Tensor | None = field(default=None, kw_only=True)
     val_w: Tensor | None = field(default=None, kw_only=True)
 
@@ -872,6 +880,8 @@ class Learner:
         self.critic_cfg = cfg.critic
         if cfg.combat_expert_lr_mult != 1.0 and not isinstance(model, RoutedSpireNet):
             raise ValueError("combat_expert_lr_mult requires independent combat and macro experts")
+        if cfg.expert_update_control != "global" and not isinstance(model, RoutedSpireNet):
+            raise ValueError("expert_update_control requires independent combat and macro experts")
         if isinstance(model, RoutedSpireNet):
             if fast or graphs or compile_model or replica_device or cfg.critic is not None or cfg.exit_coef > 0:
                 raise ValueError("combat/macro experts require eager PPO without replicas, a privileged critic or ExIt")
@@ -1283,7 +1293,9 @@ class Learner:
             if val_w is not None:
                 tens.val_w = torch.as_tensor(val_w, device=self.device, dtype=torch.float32)
             if self.mode_diagnostics:
-                diagnostics = ModeDiagnostics(self.model, rb.in_combat, self._policy_advantages(rb, actual_pb),
+                modes = (self.model.combat_rows(self.tokenizer, rb.samples)
+                         if isinstance(self.model, RoutedSpireNet) else rb.in_combat)
+                diagnostics = ModeDiagnostics(self.model, modes, self._policy_advantages(rb, actual_pb),
                                               tens.adv, rb.returns)
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
@@ -1902,7 +1914,12 @@ class Learner:
     def _group_lr(lr: float, group: dict[str, Any]) -> float:
         return lr * group.get("lr_mult", 1.0) * group.get("expert_lr_mult", 1.0)
 
-    def _minibatch_lr(self, kl: Tensor, acc: "_Accum") -> None:
+    @staticmethod
+    def _retained_lr_scale(kl: Tensor, previous: Tensor, target: float) -> Tensor:
+        scale = torch.minimum(previous, target / kl.clamp_min(target))
+        return torch.where(torch.isnan(kl), previous, scale)
+
+    def _minibatch_lr(self, kl: Tensor, acc: "_Accum", *, blocked_experts: frozenset[str] = frozenset()) -> None:
         """Set this step's Adam learning rate from KL already measured by its forward pass.
 
         A device scalar LR scales the complete Adam displacement, including existing momentum,
@@ -1917,15 +1934,40 @@ class Learner:
         target = self.cfg.kl_lr_target
         if target is None or self.distil:  # phase 0: no behaviour ratio to bound, the configured learning rate
             return
-        kl = kl.detach()
-        scale = torch.minimum(acc.lr_scale_min, target / kl.clamp_min(target))
-        scale = torch.where(torch.isnan(kl), acc.lr_scale_min, scale)
-        for group in self.opt.param_groups:
+        scale = self._retained_lr_scale(kl.detach(), acc.lr_scale_min, target)
+        groups = self.opt.param_groups
+        if blocked_experts:
+            assert isinstance(self.opt, ExpertOptimizers)
+            groups = [group for name, opt in self.opt.by_expert.items() if name not in blocked_experts
+                      for group in opt.param_groups]
+        for group in groups:
             if not group.get("critic"):  # the tower is not braked (notes/critic/contract.md 4.3)
                 group["lr"] = scale * self._group_lr(lr_at(self.cfg, self.updates), group)
         acc.lr_scale_sum += scale
         acc.lr_scale_min.copy_(scale)
         acc.lr_scale_n += 1
+
+    def _minibatch_expert_lr(self, kl: Tensor, sums_and_counts: Tensor, acc: "_Accum",
+                             accepted: tuple[str, ...]) -> None:
+        target = self.cfg.kl_lr_target
+        assert target is not None and isinstance(self.opt, ExpertOptimizers)
+        if acc.minibatches == 0:
+            acc.first_kl.copy_(kl.detach())
+        if acc.expert_lr_scale_min is None:
+            acc.expert_lr_scale_min = torch.ones(2, device=self.device)
+        for index, name in enumerate(("macro", "combat")):
+            if name not in accepted:
+                continue
+            kl_sum, count = sums_and_counts[index]
+            previous = acc.expert_lr_scale_min[index]
+            scale = self._retained_lr_scale(kl_sum / count.clamp_min(1), previous, target)
+            scale = torch.where(count > 0, scale, previous)
+            for group in self.opt.by_expert[name].param_groups:
+                group["lr"] = scale * self._group_lr(lr_at(self.cfg, self.updates), group)
+            previous.copy_(scale)
+            acc.lr_scale_sum += scale
+            acc.lr_scale_min.copy_(torch.minimum(acc.lr_scale_min, scale))
+            acc.lr_scale_n += 1
 
     # ------------------------------------------------------------------ kickstart (spire.kickstart)
     def _drop_teacher(self) -> None:
@@ -2172,6 +2214,10 @@ class Learner:
         cols = (dict(t_keep=t(rb.t_keep), t_add=t(rb.t_add)) if self._beh_mix and rb.t_keep is not None and rb.t_add is not None
                 else {})
         assert self._beh_mix == bool(cols), "taste / plan commit needs segments with t_keep/t_add records"
+        routed_mode = None
+        if cfg.expert_update_control == "expert-kl-lr":
+            assert isinstance(self.model, RoutedSpireNet) and isinstance(self.tokenizer, Tokenizer)
+            routed_mode = t(self.model.combat_rows(self.tokenizer, rb.samples), torch.bool)
         return (_TasteTensors if cols else _Tensors)(
             actions=t(rb.actions, torch.int64), logp_b=t(rb.logp), adv=t(adv), ret=t(rb.returns),
             logp_ref=t(rb.logp if reference is None else reference),
@@ -2182,15 +2228,20 @@ class Learner:
             floors=t(rb.floors_left / cfg.floors_scale), floors_mask=t(rb.win_mask, torch.bool),
             hp=t(rb.hp_post), hp_mask=t(rb.hp_mask, torch.bool),
             beh_temp=t(temps), combat=t(combat, torch.bool),
+            routed_in_combat=routed_mode,
             pot_eps=t(self._potion_eps_array(rb)) if self._potion_eps > 0.0 else None,
             **cols,
         )
 
     def _minibatch(self, samples: list[Any], mb: np.ndarray, sizes: np.ndarray | None, T: _Tensors,
                    acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None,
-                   *, diagnostics: ModeDiagnostics | None = None) -> float:
+                   *, diagnostics: ModeDiagnostics | None = None,
+                   blocked_experts: frozenset[str] = frozenset()) -> float:
         """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3)."""
         cfg = self.cfg
+        expert_opt = self.opt if isinstance(self.opt, ExpertOptimizers) else None
+        if blocked_experts and expert_opt is None:
+            raise ValueError("blocked experts require independent combat and macro experts")
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
         mb_t = torch.as_tensor(mb, device=self.device)
         if T.val_w is not None:
@@ -2211,6 +2262,7 @@ class Learner:
         v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
         self.opt.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=self.device)
+        expert_kl = torch.zeros((2, 2), device=self.device) if cfg.expert_update_control == "expert-kl-lr" else None
         ok = True
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
@@ -2318,6 +2370,13 @@ class Learner:
                 if self.distil:  # no behaviour ratio: zeros for the PPO terms
                     kl, proximal_ratio = torch.zeros_like(pmf), torch.ones_like(pmf)
                 kl_sum += kl.sum()
+                if expert_kl is not None:
+                    assert T.routed_in_combat is not None
+                    in_combat = T.routed_in_combat[i]
+                    for index, mode in enumerate((~in_combat, in_combat)):
+                        valid = mode & pm
+                        expert_kl[index, 0] += torch.where(valid, kl, 0.0).sum()
+                        expert_kl[index, 1] += valid.sum()
                 if diagnostics is not None:
                     behavior_entropy = -(torch.where(legal, logp_beh.exp(), 0.0) * logp_beh).sum(-1)
                     value_weights = torch.ones_like(v) if vw is None else vw
@@ -2348,27 +2407,48 @@ class Learner:
                               base_ent * pmf, base_ent / T.log_legal[i] * pmf)
                 acc.micro += 1
                 acc.samples += len(micro)
-        params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
-        pre_clip = diagnostics.pre_clip() if diagnostics is not None and ok else {}
+        pre_clip = diagnostics.gradient_norms() if diagnostics is not None else {}
+        accepted: tuple[str, ...] | None = () if expert_opt is not None else None
+        caps: dict[str, float] = {}
+        global_norm = None
         if ok:
-            gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
-            ok = bool(torch.isfinite(gn))
-            acc.grad_norm(float(gn) if ok else float("nan"))
+            if expert_opt is None:
+                params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+                global_norm = float(torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip))
+            else:
+                global_norm, accepted, caps = expert_opt.prepare_step(
+                    cfg.grad_clip, blocked=blocked_experts, separate_clip=cfg.expert_update_control == "expert-clip",
+                )
+            ok = math.isfinite(global_norm)
+            acc.grad_norm(global_norm if ok else float("nan"))
         if ok and self._cparams:  # the tower: its own clip (notes/critic/contract.md 4.3)
             gn_c = torch.nn.utils.clip_grad_norm_(self._cparams, cfg.grad_clip)
             ok = bool(torch.isfinite(gn_c))
             with torch.no_grad():
                 acc.critic_gn += gn_c.reshape(()) if ok else 0.0
-        if ok:
-            self._minibatch_lr(kl_sum / den["pol"], acc)
-            self.opt.step()
-            self._ema_step()
-        else:
+        applied = ok and (accepted is None or bool(accepted))
+        if applied:
+            kl = kl_sum / den["pol"]
+            if expert_kl is None:
+                self._minibatch_lr(kl, acc, blocked_experts=blocked_experts)
+            else:
+                assert accepted
+                self._minibatch_expert_lr(kl, expert_kl, acc, accepted)
+            if expert_opt is None:
+                self.opt.step()
+                self._ema_step()
+            else:
+                assert accepted
+                expert_opt.step(accepted)
+                self._ema_step(accepted_experts=accepted)
+        elif not ok:
             self.opt.zero_grad(set_to_none=True)
             acc.skipped += 1
         if diagnostics is not None:
-            diagnostics.finish_minibatch(ok, pre_clip, float(gn) if ok else None,
-                                         cfg.grad_clip, self.opt.param_groups)
+            joint_clip = cfg.expert_update_control != "expert-clip" and not blocked_experts
+            diagnostics.finish_minibatch(applied, pre_clip, global_norm if ok else None,
+                                         cfg.grad_clip if joint_clip else None, self.opt.param_groups,
+                                         accepted_experts=accepted, expert_caps=caps)
         acc.minibatches += 1
         return float(kl_sum) / den["pol"]
 
@@ -2637,21 +2717,21 @@ class Learner:
         return row
 
     @torch.no_grad()
-    def _ema_step(self, found: Tensor | None = None) -> None:
+    def _ema_step(self, found: Tensor | None = None, *, accepted_experts: tuple[str, ...] | None = None) -> None:
         """EMA of the online weights with warm-up (``decay_t = min(decay, (1 + t) / (10 + t))``, py-review 5.1:
         without it a short run's EMA keeps a large share of the random initialisation). ``found`` (device
         scalar, 1 = this minibatch's step was skipped as non-finite) zeroes the update without a sync."""
         if isinstance(self.model, RoutedSpireNet):
-            assert found is None and isinstance(self.ema, RoutedSpireNet)
-            for name, net in self.model.experts.items():
-                if any(p.grad is not None for p in net.parameters()):
-                    weight = ema_weight(self.cfg.ema_decay, self.expert_ema_steps[name])
-                    self.expert_ema_steps[name] += 1
-                    ema = self.ema.experts[name]
-                    for avg, param in zip(ema.parameters(), net.parameters()):
-                        avg.lerp_(param, weight)
-                    for avg, buf in zip(ema.buffers(), net.buffers()):
-                        avg.copy_(buf)
+            assert found is None and accepted_experts and isinstance(self.ema, RoutedSpireNet)
+            for name in accepted_experts:
+                net = self.model.experts[name]
+                weight = ema_weight(self.cfg.ema_decay, self.expert_ema_steps[name])
+                self.expert_ema_steps[name] += 1
+                ema = self.ema.experts[name]
+                for avg, param in zip(ema.parameters(), net.parameters()):
+                    avg.lerp_(param, weight)
+                for avg, buf in zip(ema.buffers(), net.buffers()):
+                    avg.copy_(buf)
             self.ema_steps += 1
             return
         w = ema_weight(self.cfg.ema_decay, self.ema_steps)
@@ -3123,6 +3203,7 @@ class _Accum:
         self.gn_sum, self.gn_n, self.skipped_dev = z(), z(), z()  # device-side optimiser steps (fast path)
         self.first_kl, self.lr_scale_sum, self.lr_scale_n = z(), z(), z()
         self.lr_scale_min = torch.ones((), device=device)
+        self.expert_lr_scale_min: Tensor | None = None
         self.critic_gn = z()  # the tower's gradient norms, summed over the minibatches (a critic learner)
         self.micro = 0
         self.minibatches = 0
@@ -3151,6 +3232,7 @@ class _Accum:
             t.zero_()
         self.critic_gn.zero_()
         self.lr_scale_min.fill_(1.0)
+        self.expert_lr_scale_min = None
         self.micro = self.minibatches = self.skipped = self.samples = 0
         self._gn = []
 

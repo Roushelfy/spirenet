@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -80,11 +81,15 @@ class RoutedSpireNet(nn.Module):
         for net in self.experts.values():
             net.load_state_dict(weights, strict=True)
 
+    @staticmethod
+    def combat_rows(tokenizer: Tokenizer, samples: Sequence[Sample]) -> np.ndarray:
+        mode_slot = tokenizer.layout.slot(Ent.GLOBAL, G.IN_COMBAT)
+        return np.fromiter((bool(s.raw[0, mode_slot]) for s in samples), bool, len(samples))
+
     def forward_samples(self, tokenizer: Tokenizer, samples: Sequence[Sample],
                         device: torch.device) -> dict[str, Tensor]:
         """Collate only the selected expert's rows, then restore the original batch order."""
-        mode_slot = tokenizer.layout.slot(Ent.GLOBAL, G.IN_COMBAT)
-        combat = np.fromiter((bool(s.raw[0, mode_slot]) for s in samples), bool, len(samples))
+        combat = self.combat_rows(tokenizer, samples)
         rows, outputs = [], []
         for name, mask in (("combat", combat), ("macro", ~combat)):
             selected = np.flatnonzero(mask)
@@ -116,10 +121,39 @@ class ExpertOptimizers:
         for opt in self.by_expert.values():
             opt.zero_grad(set_to_none=set_to_none)
 
-    def step(self) -> None:
-        for opt in self.by_expert.values():
-            if any(p.grad is not None for group in opt.param_groups for p in group["params"]):
-                opt.step()
+    def prepare_step(self, max_norm: float, *, blocked: frozenset[str] = frozenset(),
+                     separate_clip: bool = False) -> tuple[float, tuple[str, ...], dict[str, float]]:
+        """Check all backward gradients, then select and clip the experts that can step."""
+        unknown = blocked.difference(self.by_expert)
+        if unknown:
+            raise ValueError(f"unknown blocked experts: {sorted(unknown)}")
+        params = {name: [p for group in opt.param_groups for p in group["params"] if p.grad is not None]
+                  for name, opt in self.by_expert.items()}
+        all_active = [p for part in params.values() for p in part]
+        global_clip = not (blocked or separate_clip)
+        if global_clip:
+            total = float(torch.nn.utils.clip_grad_norm_(all_active, max_norm))
+        else:
+            total = float(torch.nn.utils.get_total_norm([p.grad for p in all_active]))
+        if not math.isfinite(total):
+            return total, (), {}
+        accepted = tuple(name for name, part in params.items() if part and name not in blocked)
+        for name in blocked:
+            self.by_expert[name].zero_grad(set_to_none=True)
+        if not accepted:
+            return total, accepted, {}
+        if separate_clip:
+            cap = max_norm / math.sqrt(len(accepted))
+            for name in accepted:
+                torch.nn.utils.clip_grad_norm_(params[name], cap)
+            return total, accepted, dict.fromkeys(accepted, cap)
+        if not global_clip:
+            torch.nn.utils.clip_grad_norm_([p for name in accepted for p in params[name]], max_norm)
+        return total, accepted, dict.fromkeys(accepted, max_norm)
+
+    def step(self, accepted: tuple[str, ...]) -> None:
+        for name in accepted:
+            self.by_expert[name].step()
 
     def state_dict(self) -> dict[str, Any]:
         groups, state = [], {}

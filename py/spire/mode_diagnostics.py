@@ -79,16 +79,21 @@ class ModeDiagnostics:
             self.loss_sums[int(mode)] += mode_losses
             self.pending_loss_sums[int(mode)] += mode_losses
 
-    def pre_clip(self) -> dict[str, float]:
+    def gradient_norms(self) -> dict[str, float]:
         return {name: norm([p.grad for p in params if p.grad is not None])
                 for name, params in self.parameters.items()}
 
     def finish_minibatch(self, ok: bool, pre_clip: dict[str, float], global_norm: float | None,
-                         max_norm: float, groups: Sequence[Mapping]) -> None:
+                         max_norm: float | None, groups: Sequence[Mapping], *,
+                         accepted_experts: tuple[str, ...] | None = None,
+                         expert_caps: Mapping[str, float] | None = None) -> None:
         if ok:
+            applied_modes = np.array([accepted_experts is None or name in accepted_experts
+                                      for name in ("macro", "combat")])
             for rows, masks in self.pending:
-                self.applied[rows] += masks
-            self.applied_loss_sums += self.pending_loss_sums
+                applied_rows = applied_modes[self.mode[rows].astype(np.intp)]
+                self.applied[rows] += masks & applied_rows[:, None]
+            self.applied_loss_sums[applied_modes] += self.pending_loss_sums[applied_modes]
         self.pending.clear()
         self.pending_loss_sums.fill(0)
         lrs: dict[str, list[float]] = {name: [] for name in self.parameters}
@@ -99,9 +104,13 @@ class ModeDiagnostics:
                     lrs[owner].append(float(group["lr"]))
         self.steps.append({
             "optimizer_step": ok, "applied_lrs": lrs,
+            "accepted_experts": list(accepted_experts) if accepted_experts is not None else None,
             "pre_clip_grad_norm": {name: value if np.isfinite(value) else None for name, value in pre_clip.items()},
+            "post_clip_grad_norm": self.gradient_norms() if ok else {},
+            "expert_grad_clip_caps": dict(expert_caps or {}),
             "global_pre_clip_norm": global_norm,
-            "global_clip_factor": min(1.0, max_norm / (global_norm + 1e-6)) if ok and global_norm is not None else None,
+            "global_clip_factor": min(1.0, max_norm / (global_norm + 1e-6))
+            if ok and global_norm is not None and max_norm is not None else None,
         })
 
     def result(self) -> dict:
@@ -129,7 +138,8 @@ class ModeDiagnostics:
                 "behavior_entropy": distribution(statistics[:, 3]),
             }
         partitions = {name: {
-            "optimizer_steps": sum(bool(step["applied_lrs"][name]) for step in self.steps),
+            "optimizer_steps": sum(name in step["accepted_experts"] if step["accepted_experts"] is not None
+                                   else bool(step["applied_lrs"][name]) for step in self.steps),
             "parameter_displacement_l2": norm([p.detach() - self.initial[id(p)] for p in params]),
         } for name, params in self.parameters.items()}
         return {"modes": modes, "partitions": partitions, "minibatches": self.steps}

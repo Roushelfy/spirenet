@@ -65,8 +65,10 @@ def test_expert_optimizer_and_ema_are_independent(vocab: Vocab, tmp_path: Path) 
     combat_bias = pair.experts["combat"].aux_head[-1][-1].bias
     old_combat = combat_bias.detach().clone()
     combat_bias.sum().backward()
-    learner.opt.step()
-    learner._ema_step()
+    _, accepted, _ = learner.opt.prepare_step(learner.cfg.grad_clip)
+    assert accepted == ("combat",)
+    learner.opt.step(accepted)
+    learner._ema_step(accepted_experts=accepted)
     assert not torch.equal(old_combat, combat_bias)
     assert optimizers["combat"].state and not optimizers["macro"].state
     assert learner.expert_ema_steps == {"combat": 1, "macro": 0}
