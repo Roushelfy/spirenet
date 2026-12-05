@@ -11,8 +11,8 @@ from pathlib import Path
 import sys
 
 from scripts.winrate_fixed_pair import command
-from scripts.winrate_fixed_pair_slurm import requested_gpu_slots, slurm_accounting
-from scripts.winrate_shards import digest, read
+from scripts.winrate_fixed_pair_slurm import TERMINAL, requested_gpu_slots, slurm_accounting
+from scripts.winrate_shards import collect_attempts, digest, load_panel, read, shard_seeds
 
 
 @contextmanager
@@ -48,7 +48,7 @@ def accounting(rows: list[dict]) -> tuple[dict, dict]:
 
 def admit_locked(root: Path, project: Path, stage: str, registration: Path, indices: list[int], *,
                  wall_minutes: int, remaining_reserve_seconds: int = 0,
-                 launcher: Path | None = None) -> dict:
+                 launcher: Path | None = None, signal_before_timeout: bool = False) -> dict:
     rows = ledger(root)
     plan = read(root / "protocol.json")
     caps = plan["budget"]
@@ -70,11 +70,12 @@ def admit_locked(root: Path, project: Path, stage: str, registration: Path, indi
     logs.mkdir(exist_ok=True)
     (root / "cache/cuda").mkdir(parents=True, exist_ok=True)
     registration_sha = digest(registration)
+    notification = ["--signal=B:USR1@120"] if signal_before_timeout else []
     job = command(
         "sbatch", "--parsable", "--partition=rtx-mid", "--gpus=1", f"--cpus-per-task={cpus}", "--mem=36G",
         f"--time={wall_minutes}", f"--job-name=c-cycle-{stage.replace('/', '-')}",
         f"--array={','.join(map(str, indices))}", f"--output={logs}/%x-%A_%a.out", f"--error={logs}/%x-%A_%a.err",
-        str(launcher), str(root), str(project), sys.executable, stage, str(registration), registration_sha,
+        *notification, str(launcher), str(root), str(project), sys.executable, stage, str(registration), registration_sha,
     ).split(";")[0]
     if not job.isdecimal():
         raise RuntimeError(f"Unexpected Slurm job identifier {job!r}")
@@ -90,3 +91,60 @@ def admit_locked(root: Path, project: Path, stage: str, registration: Path, indi
         stream.flush()
         os.fsync(stream.fileno())
     return result
+
+
+def advance_evaluation(root: Path, project: Path, registration: Path, *, reserve_after: int) -> dict:
+    from scripts.winrate_shards import atomic_json
+
+    with admission_lock(project):
+        plan = read(registration)
+        stage = plan["stage"]
+        rows = [row for row in ledger(root) if row["stage"] == stage]
+        if any(row["registration"] != str(registration) for row in rows):
+            raise ValueError(f"{stage} already has an allocation for different inputs")
+        usage, status = accounting(rows)
+        panel = load_panel(plan["panel"])
+        source = plan["evaluator"]["source"]["sha256"]
+        retries = sum(len(row["indices"]) for row in rows) - len({idx for row in rows for idx in row["indices"]})
+        retry_limit = plan["compute"]["max_retry_allocations"]
+        pending, retry, live, complete = [], [], [], []
+        for index, task in enumerate(plan["tasks"]):
+            attempts = [f"{row['job']}_{index}" for row in rows if index in row["indices"]]
+            output = Path(task["output"])
+            if attempts and status[attempts[-1]] not in TERMINAL:
+                live.append(index)
+                continue
+            if (output / "completed.json").is_file():
+                if not attempts:
+                    raise ValueError(f"{task['id']} ran outside the allocation ledger")
+                complete.append(index)
+                continue
+            expected = shard_seeds(task, panel)
+            scored, runs = collect_attempts(output, task, panel["name"], expected, source)
+            if len(runs) > len(attempts):
+                raise ValueError(f"{task['id']} ran outside the allocation ledger")
+            if not attempts:
+                pending.append(index)
+                continue
+            state = status[attempts[-1]]
+            if len(attempts) >= 2:
+                raise RuntimeError(f"{task['id']} exhausted the registered retries at {len(scored)}/{len(expected)} games")
+            if state == "FAILED" and not scored:
+                raise RuntimeError(f"{task['id']} failed before scoring. Inspect {attempts[-1]} before retrying")
+            retry.append(index)
+        if len(retry) > retry_limit - retries:
+            raise RuntimeError(f"{stage} has more unresolved tasks than its frozen retry allocation")
+        room = read(root / "protocol.json")["budget"]["rtx_mid_requested_gpus"] - requested_gpu_slots()
+        selected = (pending + retry)[:max(0, room)]
+        submission = None
+        if selected:
+            wall = plan["compute"]["wall_minutes"]
+            spare = retry_limit - retries - sum(index in retry for index in selected)
+            phase_remaining = (len(pending) - sum(index in pending for index in selected) + spare) * wall * 60
+            submission = admit_locked(root, project, stage, registration, selected, wall_minutes=wall,
+                                      remaining_reserve_seconds=reserve_after + phase_remaining)
+        snapshot = {"stage": stage, "completed": len(complete), "total": len(plan["tasks"]),
+                    "active": len(live), "pending": len(pending), "retry_waiting": len(retry), "usage": usage,
+                    "submission": submission}
+        atomic_json(registration.parent / "allocation.json", snapshot)
+        return snapshot
