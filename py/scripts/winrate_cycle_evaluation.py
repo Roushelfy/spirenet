@@ -45,6 +45,13 @@ def grid(root: Path, stage: str, output: Path, panel: dict, models: list[dict], 
                     "cpu_seconds": (len(tasks) + retry_shards) * EVALUATOR_WALL_MIN * 480,
                     "historical_slow_shard_seconds": 635, "headroom": 0.25},
     }
+    if stage.startswith("r03-") or stage in {"nomination", "confirmation"}:
+        registered["long_game_retry"] = {
+            "decision_cap": options["max_episode_decisions"], "wall_minutes": 28,
+            "requires_unresolved_singleton": True, "enemy": "SPECTRAL_KNIGHT",
+            "minimum_observed_decisions": 5000, "minimum_play_card_share": 0.90,
+            "reason": "Two documented long-card loops exhausted the standard attempt and required longer singleton wall time.",
+        }
     freeze(output, registered)
     return registered
 

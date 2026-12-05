@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import sys
 
-from scripts.winrate_fixed_pair import command
+from scripts.winrate_fixed_pair import command, freeze, reference
 from scripts.winrate_fixed_pair_slurm import TERMINAL, requested_gpu_slots, slurm_accounting
 from scripts.winrate_shards import collect_attempts, digest, load_panel, read, shard_seeds
 
@@ -94,6 +94,25 @@ def admit_locked(root: Path, project: Path, stage: str, registration: Path, indi
     return result
 
 
+def long_game_receipt(task: dict, attempt: dict, missing: str, panel: str, rule: dict) -> dict | None:
+    folder = Path(attempt["launch"]).parent / panel
+    result, log = folder / "result.json", folder / "result.episodes.jsonl"
+    if not attempt["decision_count_complete"] or read(result)["stop_reason"] != "round_budget":
+        return None
+    for line in log.read_text().splitlines():
+        row = json.loads(line)
+        if row["seed"] != missing or row["result"] != "shutdown":
+            continue
+        decisions = row["decisions"]
+        cards = row.get("action_verbs", {}).get("PLAY_CARD", 0)
+        if (rule["enemy"] in row.get("enemies", ()) and decisions >= rule["minimum_observed_decisions"]
+                and cards >= rule["minimum_play_card_share"] * decisions):
+            return {"task_id": task["id"], "unresolved_seed": missing,
+                    "last_result": reference(result), "last_log": reference(log),
+                    "observed_decisions": decisions, "observed_play_card_actions": cards}
+    return None
+
+
 def advance_evaluation(root: Path, project: Path, registration: Path, *, reserve_after: int) -> dict:
     from scripts.winrate_shards import atomic_json
 
@@ -117,6 +136,8 @@ def advance_evaluation(root: Path, project: Path, registration: Path, *, reserve
         retries += ceil(sum(row["wall_minutes"] * len(row["indices"]) for row in recoveries)
                         / plan["compute"]["wall_minutes"])
         retry_limit = plan["compute"]["max_retry_allocations"]
+        long_rule = plan.get("long_game_retry")
+        longer = {}
         pending, retry, live, complete = [], [], [], []
         for index, task in enumerate(plan["tasks"]):
             attempts = [f"{row['job']}_{index}" for row in rows + recoveries if index in row["indices"]]
@@ -143,13 +164,34 @@ def advance_evaluation(root: Path, project: Path, registration: Path, *, reserve
                 raise RuntimeError(f"{task['id']} failed before scoring. Inspect {attempts[-1]} before retrying")
             if runs and runs[-1]["process"] and runs[-1]["process"]["exit_code"] and not runs[-1]["result_sha256"]:
                 raise RuntimeError(f"{task['id']} has no finalized evaluator result. Inspect {attempts[-1]} before retrying")
+            if long_rule and len(runs) == 1 and len(scored) == len(expected) - 1:
+                missing = next(seed for seed in expected if seed not in scored)
+                trigger = long_game_receipt(task, runs[0], missing, panel["name"], long_rule)
+                if trigger:
+                    longer[index] = trigger | {"previous_attempts": runs, "preserved_games": len(scored)}
             retry.append(index)
         if len(retry) > retry_limit - retries:
             raise RuntimeError(f"{stage} has more unresolved tasks than its frozen retry allocation")
         room = read(root / "protocol.json")["budget"]["rtx_mid_requested_gpus"] - requested_gpu_slots()
         selected = (pending + retry)[:max(0, room)]
         submission = None
-        if selected:
+        long_index = next((index for index in selected if index in longer), None)
+        base_wall = plan["compute"]["wall_minutes"]
+        if long_index is not None and retry_limit - retries - len(retry) >= ceil(long_rule["wall_minutes"] / base_wall) - 1:
+            wall = long_rule["wall_minutes"]
+            analysis = Path(__file__).with_name("winrate_cycle_recover.py")
+            receipt = registration.parent / f"registered-long-game-retry-{long_index}.json"
+            freeze(receipt, longer[long_index] | {
+                "mode": "registered_singleton_recovery_v1", "original_grid": reference(registration), "index": long_index,
+                "evaluator": plan["evaluator"], "analysis": reference(analysis), "retry_rule": long_rule,
+                "fresh_wall_limit_s": wall * 60 - 45,
+            })
+            slots = ceil(wall / base_wall)
+            phase_remaining = (len(pending) + retry_limit - retries - slots) * base_wall * 60
+            submission = admit_locked(root, project, f"{stage}-recovery", receipt, [long_index], wall_minutes=wall,
+                                      remaining_reserve_seconds=reserve_after + phase_remaining,
+                                      launcher=analysis.with_suffix(".sbatch"))
+        elif selected:
             wall = plan["compute"]["wall_minutes"]
             spare = retry_limit - retries - sum(index in retry for index in selected)
             phase_remaining = (len(pending) - sum(index in pending for index in selected) + spare) * wall * 60
