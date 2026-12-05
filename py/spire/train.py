@@ -62,7 +62,7 @@ from .actor import (
     validate_distribution,
 )
 from .advice import Advisor, parse_advice
-from .continuation import MILESTONES, Branch
+from .continuation import Branch, RoundBranch
 from .practice_config import ConstructedConfig
 from .unreleased import ConstructedActor
 from .distributions import DEFAULT_POTION_EXPLORATION_ROOMS, resolve_room_ids
@@ -1665,7 +1665,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                                 migrate_fool_mech=cfg.migrate_fool_mech,
                                 migrate_crystal_mech=cfg.migrate_crystal_mech,
                                 migrate_class_deck_mech=cfg.migrate_class_deck_mech,
-                                require_ema_steps=branch is not None)
+                                require_ema_steps=branch is not None,
+                                registered_base_lr=(branch.registered_base_lr(fresh_parent)
+                                                    if branch is not None else None))
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -2507,15 +2509,19 @@ class Supervisor:
         state_path = self.run_dir / "train_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
         if cfg.continuation:
+            branch = Branch.load(cfg.continuation, cfg.seed, cfg.combat_macro_experts)
             start = int(state.get("decisions", 0))
-            next_limit = next((limit for limit in MILESTONES if limit > start), None)
+            next_limit = next((limit for limit in branch.stops if limit > start), None)
             if (not resume or cfg.topology != "threads" or cfg.actor.actors != 1 or cfg.learner.fast
                     or cfg.learner.cuda_graphs or cfg.learner.compile or not cfg.learner.mode_diagnostics
                     or cfg.learner.allow_ppo_config_change or cfg.learner.pipeline_prepare or cfg.learner.replica_device
                     or cfg.initialize_ema or cfg.max_updates is not None or cfg.duration_s is not None
                     or next_limit is None or cfg.max_env_decisions != next_limit):
                 raise ValueError(f"Continuation requires the registered eager learner and next exact stop {next_limit}")
-            Branch.load(cfg.continuation, cfg.seed, cfg.combat_macro_experts)
+            if isinstance(branch, RoundBranch) and (cfg.ppo.lr != branch.spec["base_lr"]
+                    or any(getattr(cfg, item.name) for item in dataclasses.fields(cfg)
+                           if item.name.startswith("migrate_") or item.name in ("rules_free", "reset_seat_symmetry_optimizer"))):
+                raise ValueError("A registered C round only permits its declared initial base LR")
         # Actors must wait for this learner's first publication, including when resuming an older checkpoint.
         weights = self.run_dir / "weights"
         (weights / "LATEST").unlink(missing_ok=True)

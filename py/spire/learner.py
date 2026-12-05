@@ -2302,6 +2302,8 @@ class Learner:
         """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3)."""
         cfg = self.cfg
         expert_opt = self.opt if isinstance(self.opt, ExpertOptimizers) else None
+        frozen_experts = self.parameter_stage.frozen_experts if self.parameter_stage else frozenset()
+        blocked_experts |= frozen_experts
         if blocked_experts and expert_opt is None:
             raise ValueError("blocked experts require independent combat and macro experts")
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
@@ -2435,7 +2437,10 @@ class Learner:
             if not torch.isfinite(loss):
                 ok = False
                 break
-            loss.backward()
+            if loss.requires_grad:
+                loss.backward()
+            elif not frozen_experts:
+                raise RuntimeError("Trainable PPO objective is disconnected from the model")
             with torch.no_grad():
                 base_logp = legal_uniform_log_probs(logits) if self._exploration is not None else logp_all
                 base_ent = -(torch.where(legal, base_logp.exp(), 0.0) * base_logp).sum(-1)
@@ -2461,11 +2466,16 @@ class Learner:
                         removal_rows = out["teach_removal"] * self._rules_coef_dev / den["all"]
                     else:
                         removal_mask, removal_rows = torch.zeros_like(pm), torch.zeros_like(v)
+                    masks = (pm, (value_weights > 0) & (cfg.vf_coef != 0),
+                             (wm > 0) & (cfg.aux_win != 0), (fm > 0) & (cfg.aux_floors != 0),
+                             (hm > 0) & (cfg.aux_hp != 0), removal_mask)
+                    if frozen_experts:
+                        active = torch.as_tensor(diagnostics.mode[micro] == ("combat" not in frozen_experts),
+                                                 device=self.device)
+                        masks = tuple(mask & active for mask in masks)
                     diagnostics.micro(
                         micro,
-                        (pm, (value_weights > 0) & (cfg.vf_coef != 0),
-                         (wm > 0) & (cfg.aux_win != 0), (fm > 0) & (cfg.aux_floors != 0),
-                         (hm > 0) & (cfg.aux_hp != 0), removal_mask),
+                        masks,
                         (kl, ratio, ((proximal_ratio - 1).abs() > cfg.clip).float(), behavior_entropy),
                         (-surr * pmf / den["pol"], cfg.vf_coef * value_rows / den["val"],
                          cfg.aux_win * win_rows / den["win"], cfg.aux_floors * floor_rows / den["floors"],
@@ -2973,7 +2983,8 @@ class Learner:
              migrate_random_ban_input: bool = False,
              migrate_fool_mech: bool = False,
              migrate_crystal_mech: bool = False,
-             migrate_class_deck_mech: bool = False, require_ema_steps: bool = False) -> dict[str, Any]:
+             migrate_class_deck_mech: bool = False, require_ema_steps: bool = False,
+             registered_base_lr: tuple[float, float] | None = None) -> dict[str, Any]:
         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
 
         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
@@ -3009,9 +3020,14 @@ class Learner:
         saved_plans = PlanConfig(**saved.pop("plans")) if "plans" in saved else PlanConfig()  # pre-plans checkpoints
         saved_cfg = PPOConfig(**saved, gae=saved_gae, taste=saved_taste, kickstart=saved_kick, rules=saved_rules,
                               plans=saved_plans)
+        if registered_base_lr is not None:
+            prior_lr, target_lr = registered_base_lr
+            if (allow_config_change or (saved_cfg.lr, self.cfg.lr) != (prior_lr, target_lr)
+                    or _normalise(replace(saved_cfg, lr=target_lr).to_dict()) != _normalise(self.cfg.to_dict())):
+                raise ValueError(f"{path}: registered fork permits only the declared absolute base LR change")
         if saved_cfg.policy_teacher and ck["counters"].get("policy_teacher_sha256") != self.teacher_sha256:
             raise ValueError(f"{path}: the policy teacher checkpoint identity changed")
-        compared = saved_cfg
+        compared = saved_cfg if registered_base_lr is None else replace(saved_cfg, lr=self.cfg.lr)
         if saved_kick.on and self.cfg.kickstart.on and saved_kick.phase == 1 and \
                 saved_kick.floor != self.cfg.kickstart.floor:
             # tree p7: a changed kickstart.floor is the one accepted kickstart change (refade_after_resume: before the

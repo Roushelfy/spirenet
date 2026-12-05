@@ -28,7 +28,7 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def build_learner(config, tokenizer, catalog, checkpoint):
+def build_learner(config, tokenizer, catalog, checkpoint, **load_options):
     ls = config.learner
     ppo = replace(config.ppo, micro_tokens=ls.micro_tokens) if ls.micro_tokens else config.ppo
     learner = Learner(build_net(config, tokenizer, catalog), tokenizer, ppo, device="cuda:0",
@@ -40,7 +40,7 @@ def build_learner(config, tokenizer, catalog, checkpoint):
                       confident_policy_only=ls.confident_policy_only,
                       confident_unbiased_mode=ls.confident_unbiased_mode,
                       mode_diagnostics=ls.mode_diagnostics)
-    learner.load(checkpoint)
+    learner.load(checkpoint, **load_options)
     return learner
 
 
