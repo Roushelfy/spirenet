@@ -86,9 +86,17 @@ def audit(root: Path, number: str) -> dict:
         raise ValueError("Training must finish before the round audit")
     resources = allocations(rows)
     parent, ids, manifest = model_contract(folder, plan)
+    exclusions = read(Path(plan["tasks"][0]["config"]["path"]))["exclude_seed_panels"]
+    forbidden = {seed for path in exclusions for seed in read(Path(path))["seeds"]}
     audited = {}
     for i, task in enumerate(plan["tasks"]):
         run = folder / "train" / task["id"]
+        if read(Path(task["config"]["path"]))["exclude_seed_panels"] != exclusions:
+            raise ValueError("The balanced matrix uses different training seed exclusions")
+        episode_log = run / "episodes.jsonl"
+        seeds = {json.loads(line)["seed"] for line in episode_log.read_text().splitlines()}
+        if seeds & forbidden:
+            raise ValueError(f"{task['id']} used a registered excluded evaluation seed")
         events = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
         updates = [event for event in events if event["kind"] == "learner"]
         stops = [event for event in events if event.get("what") == "stop" and event["reason"] == "max_env_decisions"]
@@ -164,11 +172,13 @@ def audit(root: Path, number: str) -> dict:
                                "cumulative_exposure": dict(cumulative), "per_expert": per_expert}
             previous, before = saved, done
         audited[task["id"]] = {"metrics": reference(run / "metrics.jsonl"), "stops": recorded, "jobs": jobs,
+                               "episode_log": reference(episode_log), "distinct_logged_seeds": len(seeds),
                                "process_lifetimes": [event for event in events
                                                      if event.get("what") in ("start", "stop")]}
     if sum(item["stops"]["d1m"]["decisions"] for item in audited.values()) != plan["decision_budget"]:
         raise ValueError("Training decisions disagree with the balanced round allocation")
-    result = {"protocol": reference(folder / "protocol.json"), "usage": usage, "runs": audited}
+    result = {"protocol": reference(folder / "protocol.json"), "usage": usage, "runs": audited,
+              "excluded_evaluation_seeds": len(forbidden)}
     freeze(folder / "training-audit.json", result)
     return result
 
