@@ -146,12 +146,13 @@ def audit(root: Path, number: str) -> dict:
                 kl_rows = sum(item["approximate_kl"]["count"] for item in mode_data)
                 weighted_kl = sum(item["approximate_kl"]["count"] * (item["approximate_kl"]["mean"] or 0)
                                   for item in mode_data)
+                explained = [value for row in phase if (value := row["experts"][name]["explained_variance"]) is not None]
                 per_expert[name] = {"clock_steps": clocks[name], "displacement_l2_sum": area_stats,
                                     "value_loss_sum": sum(item["applied_weighted_loss_sums"]["value"]
                                                           for item in mode_data),
                                     "mean_approximate_kl": weighted_kl / kl_rows if kl_rows else None,
-                                    "mean_explained_variance": mean(row["experts"][name]["explained_variance"]
-                                                                    for row in phase)}
+                                    "mean_explained_variance": mean(explained) if explained else None,
+                                    "explained_variance_defined_updates": len(explained)}
             checkpoint_event = next(row for row in events if row["kind"] == "checkpoint"
                                     and row["reason"] == "final" and row["updates"] == done
                                     and row["t"] <= stop["t"])
