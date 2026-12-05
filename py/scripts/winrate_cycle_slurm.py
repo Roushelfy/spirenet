@@ -131,6 +131,8 @@ def advance_evaluation(root: Path, project: Path, registration: Path, *, reserve
                 raise RuntimeError(f"{task['id']} exhausted the registered retries at {len(scored)}/{len(expected)} games")
             if state == "FAILED" and not scored:
                 raise RuntimeError(f"{task['id']} failed before scoring. Inspect {attempts[-1]} before retrying")
+            if runs and runs[-1]["process"] and runs[-1]["process"]["exit_code"] and not runs[-1]["result_sha256"]:
+                raise RuntimeError(f"{task['id']} has no finalized evaluator result. Inspect {attempts[-1]} before retrying")
             retry.append(index)
         if len(retry) > retry_limit - retries:
             raise RuntimeError(f"{stage} has more unresolved tasks than its frozen retry allocation")

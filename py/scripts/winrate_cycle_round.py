@@ -22,6 +22,12 @@ WALL_TRAIN_MIN = 34
 TRAIN_RETRIES = 2
 
 
+def round_cost(arm_count: int, references_count: int) -> tuple[int, int]:
+    eval_shards = arm_count * 3 * 7 + 5 * references_count
+    return ((arm_count * 3 + TRAIN_RETRIES) * WALL_TRAIN_MIN * 60,
+            (eval_shards + 8) * EVALUATOR_WALL_MIN * 60)
+
+
 def stages(part: str, until: int = 0) -> dict:
     events = [{"local_start": 0, "part": part}]
     if until:
@@ -103,10 +109,11 @@ def register(root: Path, number: str, trainer: Path, parent_model: dict, matrix:
     if (not 2 <= len(matrix) <= 3 or len({item["id"] for item in matrix}) != len(matrix)
             or sum(item["role"] == "control" for item in matrix) != 1):
         raise ValueError("A round needs one control and one or two distinct treatment arms")
-    if any("frozen" in {row["part"] for mode in item["schedules"].values() for row in mode}
-           for item in matrix):
-        isolation = read(root / "replay/isolation/result.json")
-        if not isolation["passed"]:
+    isolation_path = root / "replay/isolation/result.json"
+    isolates_expert = any("frozen" in {row["part"] for mode in item["schedules"].values() for row in mode}
+                          for item in matrix)
+    if isolates_expert:
+        if not read(isolation_path)["passed"]:
             raise ValueError("Whole-expert isolation needs its own combat/macro/mixed replay pass")
     folder = root / "rounds" / number
     if (folder / "protocol.json").exists():
@@ -115,9 +122,9 @@ def register(root: Path, number: str, trainer: Path, parent_model: dict, matrix:
     anchor = read(root / "references.json")["anchor"]
     seeds = cycle["round_training_seeds"][number]
     references_count = 1 + (parent["sha256"] != anchor["sha256"])
-    eval_shards = len(matrix) * len(seeds) * 7 + 5 * references_count
-    train_seconds = (len(matrix) * len(seeds) + TRAIN_RETRIES) * WALL_TRAIN_MIN * 60
-    eval_seconds = (eval_shards + 8) * EVALUATOR_WALL_MIN * 60
+    if len(seeds) != 3:
+        raise ValueError("A matched round requires three registered continuation streams")
+    train_seconds, eval_seconds = round_cost(len(matrix), references_count)
     usage, _ = accounting(ledger(root))
     already = usage.get("gpu_seconds", 0) + usage.get("reserved_gpu_seconds", 0)
     cpu_already = usage.get("cpu_seconds", 0) + usage.get("reserved_cpu_seconds", 0)
@@ -158,6 +165,12 @@ def register(root: Path, number: str, trainer: Path, parent_model: dict, matrix:
                           "branch": reference(branch_path), "initial_updates": parent["counters"]["updates"]})
     runtime = root / "source/environment.json"
     environment = read(runtime) | {"trainer_commit": source_commit}
+    for key, relative in (("host_launch", baseline["hosts"]["real_config"]),
+                          ("removal_rules", baseline["tokenizer"]["removal_ratings"])):
+        pinned = reference(trainer / "py" / relative)
+        if pinned["sha256"] != environment[key]["sha256"]:
+            raise ValueError(f"Pinned trainer changes the registered {key}")
+        environment[key] = pinned
     freeze(folder / "environment.json", environment)
     source = command("git", "-C", str(trainer), "ls-files", "py/spire", "py/configs", "py/scripts")
     files = {trainer / relative for relative in source.splitlines()}
@@ -167,12 +180,15 @@ def register(root: Path, number: str, trainer: Path, parent_model: dict, matrix:
     ))
     files.update(Path(task[key]["path"]) for task in tasks for key in ("config", "branch"))
     files.update((folder / "environment.json", root / "protocol.json", root / "diagnostics/disposition.json"))
+    if isolates_expert:
+        files.add(isolation_path)
     manifest = folder / "training.SHA256SUMS"
     manifest.write_text("".join(f"{digest(path)}  {path}\n" for path in sorted(files)))
     registered = {
         "mode": ROUND_PROTOCOL, "round": number, "registered_utc": datetime.now(timezone.utc).isoformat(),
         "cycle": reference(root / "protocol.json"), "choice": choice, "trainer": {"path": str(trainer), "commit": source_commit},
-        "source": reference(manifest), "replay": reference(replay_path), "parent": parent,
+        "source": reference(manifest), "replay": reference(replay_path),
+        "isolation_replay": reference(isolation_path) if isolates_expert else None, "parent": parent,
         "parent_model": parent_model, "arms": matrix, "seeds": seeds, "stops": STOPS, "scored": list(STOPS)[1:],
         "panels": panels, "tasks": tasks, "decision_budget": len(tasks) * MILESTONES[-1],
         "compute": {"training_wall_minutes": WALL_TRAIN_MIN, "training_gpu_seconds": train_seconds,
@@ -210,8 +226,8 @@ def advance_training(root: Path, project: Path, number: str) -> dict:
             if (run / "ckpt/d1m-continuation.json").exists():
                 if not attempts:
                     raise ValueError(f"{task['id']} trained outside its registered allocation")
-                for label in plan["stops"]:
-                    freeze_stop(folder, task["id"], label, create=False)
+                if any(not (run / "ckpt" / f"{label}-continuation.json").is_file() for label in plan["stops"]):
+                    raise ValueError(f"{task['id']} lacks a registered milestone receipt")
                 complete.append(index)
             elif not attempts:
                 if (run / "train_state.json").exists():
@@ -312,7 +328,8 @@ def round_grid(root: Path, number: str, stage: str) -> dict:
                      "checkpoint": anchor["path"], "sha256": anchor["sha256"], "version": anchor["version"],
                      "lineage_decisions": anchor["decisions"]})
     models = []
-    dependencies = {"training_registration": reference(folder / "protocol.json")}
+    dependencies = {"training_registration": reference(folder / "protocol.json"),
+                    "exact_training_audit": reference(folder / "training-audit.json")}
     if stage == "ranking":
         decisions = read(folder / "screening/selections.json")
         models = decisions["selected"]
