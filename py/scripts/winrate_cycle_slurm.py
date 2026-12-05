@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
+from math import ceil
 import os
 from pathlib import Path
 import sys
@@ -99,17 +100,26 @@ def advance_evaluation(root: Path, project: Path, registration: Path, *, reserve
     with admission_lock(project):
         plan = read(registration)
         stage = plan["stage"]
-        rows = [row for row in ledger(root) if row["stage"] == stage]
+        all_rows = ledger(root)
+        rows = [row for row in all_rows if row["stage"] == stage]
         if any(row["registration"] != str(registration) for row in rows):
             raise ValueError(f"{stage} already has an allocation for different inputs")
-        usage, status = accounting(rows)
+        recoveries = [row for row in all_rows if row["stage"] == f"{stage}-recovery"]
+        if any(read(Path(row["registration"]))["original_grid"]["sha256"] != digest(registration)
+               for row in recoveries):
+            raise ValueError(f"{stage} has a recovery for a different original grid")
+        usage, status = accounting(rows + recoveries)
+        recoveries = [row for row in recoveries
+                      if any(status[f"{row['job']}_{index}"] != "CANCELLED" for index in row["indices"])]
         panel = load_panel(plan["panel"])
         source = plan["evaluator"]["source"]["sha256"]
         retries = sum(len(row["indices"]) for row in rows) - len({idx for row in rows for idx in row["indices"]})
+        retries += ceil(sum(row["wall_minutes"] * len(row["indices"]) for row in recoveries)
+                        / plan["compute"]["wall_minutes"])
         retry_limit = plan["compute"]["max_retry_allocations"]
         pending, retry, live, complete = [], [], [], []
         for index, task in enumerate(plan["tasks"]):
-            attempts = [f"{row['job']}_{index}" for row in rows if index in row["indices"]]
+            attempts = [f"{row['job']}_{index}" for row in rows + recoveries if index in row["indices"]]
             output = Path(task["output"])
             if attempts and status[attempts[-1]] not in TERMINAL:
                 live.append(index)

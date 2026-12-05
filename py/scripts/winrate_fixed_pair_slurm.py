@@ -38,7 +38,7 @@ def slurm_accounting(ledger: list[dict], wall_seconds: int, cpus_per_task: int) 
                      "reserved_cpu_seconds": 0}, {}
     if not ledger:
         return usage, recent
-    data = command("sacct", "-X", "-n", "-P", "-j", ",".join(row["job"] for row in ledger),
+    data = command("sacct", "--array", "-X", "-n", "-P", "-j", ",".join(row["job"] for row in ledger),
                    "-o", "JobID,State,ElapsedRaw,AllocCPUS,AllocTRES")
     accounting = {}
     for line in data.splitlines():
