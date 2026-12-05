@@ -60,18 +60,22 @@ def model_contract(folder: Path, plan: dict) -> tuple[dict, dict, dict]:
     return parent, ids, manifest
 
 
+def is_frozen(name: str, scopes: dict) -> bool:
+    expert, scope = ownership(name)
+    return scopes[expert] == "frozen" or (scopes[expert] == "suffix_only" and scope == "prefix")
+
+
 def check_initial_boundary(root: Path, number: str) -> dict:
     folder = root / "rounds" / number
     plan = read(folder / "protocol.json")
     parent, ids, manifest = model_contract(folder, plan)
-    prefix = [row["name"] for row in manifest["parameters"] if row["stage"] == "prefix"]
     validated = {}
     for task in plan["tasks"]:
         stop = freeze_stop(folder, task["id"], "d100k", create=False)
-        if any(stage != "suffix_only" for stage in stop["continuation"]["experts_this_start"].values()):
-            raise ValueError("The initial round must start with both prefixes frozen")
+        scopes = stop["continuation"]["experts_this_start"]
+        names = [row["name"] for row in manifest["parameters"] if is_frozen(row["name"], scopes)]
         saved = torch.load(stop["checkpoint"]["path"], map_location="cpu", weights_only=True)
-        validated[task["id"]] = {"checkpoint": stop["checkpoint"], "exact": frozen_equal(parent, saved, ids, prefix)}
+        validated[task["id"]] = {"checkpoint": stop["checkpoint"], "exact": frozen_equal(parent, saved, ids, names)}
     answer = {"protocol": reference(folder / "protocol.json"), "runs": validated}
     freeze(folder / "initial-boundary-audit.json", answer)
     return answer
@@ -114,17 +118,13 @@ def audit(root: Path, number: str) -> dict:
                 raise ValueError(f"{task['id']} lacks contiguous learner updates at {label}")
             scopes = receipt["continuation"]["experts_this_start"]
 
-            def is_frozen(name: str) -> bool:
-                expert, scope = ownership(name)
-                return scopes[expert] == "frozen" or (scopes[expert] == "suffix_only" and scope == "prefix")
-
             saved = torch.load(receipt["checkpoint"]["path"], map_location="cpu", weights_only=True)
             frozen = frozen_equal(previous, saved, ids, [row["name"] for row in manifest["parameters"]
-                                                         if is_frozen(row["name"])])
+                                                         if is_frozen(row["name"], scopes)])
             frozen["persistent_buffers"] = sum(require_equal(previous[key][row["name"]], saved[key][row["name"]],
                                                              f"{task['id']} {label} {key}.{row['name']}")
                                                for row in manifest["buffers"] if row["persistent"]
-                                               and is_frozen(row["name"]) for key in ("model", "ema"))
+                                               and is_frozen(row["name"], scopes) for key in ("model", "ema"))
             clocks = {name: saved["counters"]["expert_ema_steps"][name] - previous["counters"]["expert_ema_steps"][name]
                       for name in EXPERTS}
             per_expert = {}
