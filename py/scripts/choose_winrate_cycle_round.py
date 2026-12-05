@@ -45,12 +45,16 @@ def choose(root: Path, last: str) -> dict:
     parent = decision["working_parent"]
     choice = {"completed": history, "rounds": rounds, "prior_working_parent": parent,
               "families_retired": sorted(family for family, count in failures.items() if count >= 2)}
-    if last == "02" and treatments:
-        candidate = treatments[0]
+    if last == "02" and useful:
+        focus = useful[0]
+        candidate = focus if focus["role"] == "candidate" else min(
+            (recipe for recipe in plan["arms"] if recipe["role"] == "candidate" and failures[recipe["family"]] < 2),
+            key=lambda row: (-effects[row["id"]]["own_parent"]["mean_difference"], row["id"]), default=None)
         # Replicate the same comparison on new continuation draws from the same full parent.
-        return choice | {"action": "register", "family": candidate["family"], "intent": "independent_seed_replication",
-                         "parent": plan["parent_model"], "matrix": [control, candidate],
-                         "evidence": effects[candidate["id"]]}
+        if candidate is not None:
+            return choice | {"action": "register", "family": focus["family"], "intent": "independent_seed_replication",
+                             "replication_focus": focus["id"], "parent": plan["parent_model"],
+                             "matrix": [control, candidate], "evidence": effects[focus["id"]]}
     if treatments and treatments[0]["family"] == "long_freeze":
         selected = treatments[0]
         matrix = [selected | {"role": "control"},
