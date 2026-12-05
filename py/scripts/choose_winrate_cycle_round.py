@@ -34,9 +34,12 @@ def choose(root: Path, last: str) -> dict:
         decision_path = round_folder / "decision.json"
         stats = read(decision_path)["comparisons"]
         history[number] = reference(decision_path)
+        family_useful = {}
         for recipe in reg["arms"]:
-            if recipe["role"] != "control" and not stats[recipe["id"]]["useful"]:
-                failures[recipe["family"]] += 1
+            if recipe["role"] != "control":
+                family = recipe["family"]
+                family_useful[family] = family_useful.get(family, False) or stats[recipe["id"]]["useful"]
+        failures.update(family for family, useful in family_useful.items() if not useful)
     effects = decision["comparisons"]
     useful = [recipe for recipe in plan["arms"] if effects[recipe["id"]]["useful"]]
     useful.sort(key=lambda row: (-effects[row["id"]]["own_parent"]["mean_difference"], row["id"]))
