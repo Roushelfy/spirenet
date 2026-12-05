@@ -17,8 +17,6 @@ from spire.tokenize import Sample, batch_to
 
 
 def verify(root: Path, advisor: Path, archive: Path) -> dict:
-    from infer import attach_score_hook, load_model
-
     decision_path = root / "confirmation/decision.json"
     result = read(decision_path)
     if result["decision"] != "integration_required":
@@ -42,12 +40,23 @@ def verify(root: Path, advisor: Path, archive: Path) -> dict:
         tmp.replace(export)
     exact = require_equal(published, torch.load(export, map_location="cpu", weights_only=True), "EMA export")
     del source, published
+    parity = compare_export(checkpoint, export, fixture, advisor, model["version"])
+    report = {"passed": True, "confirmation": reference(decision_path), "checkpoint": reference(checkpoint),
+              "export": reference(export), "export_exact_tensors": exact, "advisor_loader": reference(advisor / "server/infer.py"),
+              "fixture": reference(fixture), "new_rollout_games": 0} | parity
+    freeze(folder / "result.json", report)
+    return report
+
+
+def compare_export(checkpoint: Path, export: Path, fixture: Path, advisor: Path, expected_version: int) -> dict:
+    from infer import attach_score_hook, load_model
+
     loaded = load_model(export, device=torch.device("cpu"), weights="ema", vocab_dir=advisor / "vocab")
     native, tokenizer, version, extra = load_policy_net(
         checkpoint, device="cpu", vocab_path=loaded.vocab_path, catalog_path=loaded.catalog_path,
     )
     if (not isinstance(native, RoutedSpireNet) or loaded.macro_net is None
-            or loaded.version != model["version"] or loaded.version != version
+            or loaded.version != expected_version or loaded.version != version
             or loaded.reset_flags != extra["actor_reset_flags"] or loaded.reset_flags != 15131
             or loaded.tok.config.rules_mode != tokenizer.config.rules_mode):
         raise ValueError("Advisor routing/RESET contract differs from the confirmed policy")
@@ -80,13 +89,8 @@ def verify(root: Path, advisor: Path, archive: Path) -> dict:
             matches[mode] += 1
     if not all(matches[key] for key in ("combat", "macro")) or max(errors.values()) > 2e-6:
         raise ValueError(f"Advisor EMA forward parity failed: {errors}")
-    report = {"passed": True, "confirmation": reference(decision_path), "checkpoint": reference(checkpoint),
-              "export": reference(export), "export_exact_tensors": exact, "advisor_loader": reference(advisor / "server/infer.py"),
-              "fixture": reference(fixture), "matches": dict(matches), "max_absolute_errors": dict(errors),
-              "legal_masks_equal": True, "greedy_actions_equal": True, "reset_flags": loaded.reset_flags,
-              "new_rollout_games": 0}
-    freeze(folder / "result.json", report)
-    return report
+    return {"matches": dict(matches), "max_absolute_errors": dict(errors), "legal_masks_equal": True,
+            "greedy_actions_equal": True, "reset_flags": loaded.reset_flags}
 
 
 if __name__ == "__main__":
